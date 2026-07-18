@@ -5,6 +5,8 @@
 # of the core sby_mode_*.py machinery so they can evolve independently:
 #
 #   rdc     - V39 : reset-domain-crossing structural detector
+#   cdc     - V40 : clock-domain-crossing glitch / reconvergence /
+#                   combinational CDC + hierarchical roll-up + waivers
 #   safety  - V49 : fault-injection / safety-mechanism proof (stuck-at)
 #   vacuity - V30 : vacuity / dead-assume (unreachable-antecedent) detector
 #   triage  - V46 : automated formal-trace triage -> structured JSON

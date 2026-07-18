@@ -1,0 +1,6 @@
+{
+  "waivers": [
+    {"src": "no_such_signal", "dst": "also_missing",
+     "reason": "left behind after the signal was renamed"}
+  ]
+}

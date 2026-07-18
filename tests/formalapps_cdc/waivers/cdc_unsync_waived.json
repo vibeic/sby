@@ -1,0 +1,6 @@
+{
+  "waivers": [
+    {"src": "a", "dst": "q_out", "port": "D",
+     "reason": "quasi-static config bit, held stable by software before use"}
+  ]
+}
