@@ -273,23 +273,25 @@ def rewrite_for_target(text, props, target, transform):
 _FRAME_RE = re.compile(r"asserted in frame (\d+)")
 
 
-def run_sby_job(workdir, files, top, depth, engine, sby_exe="sby",
-                read_opts="-formal"):
-    """Write a .sby job for one rewritten design and run it.  Returns
-    (verdict, frame, logtext) where verdict in {'PASS','FAIL','ERROR'} and
-    frame is the cex depth (int) or None."""
+def run_sby_script(workdir, files, script, depth, engine, sby_exe="sby",
+                   mode="prove"):
+    """Write a .sby job whose [script] section is `script` (a list of yosys
+    commands) and run it.  Returns (verdict, frame, logtext) where verdict is
+    in {'PASS','FAIL','ERROR'} and frame is the cex depth (int) or None.
+
+    This is the single point at which a verdict is obtained: every app reduces
+    to a yosys script plus the raw engine result, so no app can invent one.
+    """
     os.makedirs(workdir, exist_ok=True)
     filenames = []
-    for idx, (name, content) in enumerate(files):
-        path = os.path.join(workdir, name)
-        with open(path, "w") as f:
+    for name, content in files:
+        with open(os.path.join(workdir, name), "w") as f:
             f.write(content)
         filenames.append(name)
 
-    read_line = f"read {read_opts} " + " ".join(filenames)
     sby_text = (
         "[options]\n"
-        "mode prove\n"
+        f"mode {mode}\n"
         f"depth {depth}\n"
         "aigsmt none\n"
         "\n"
@@ -297,8 +299,7 @@ def run_sby_job(workdir, files, top, depth, engine, sby_exe="sby",
         f"{engine}\n"
         "\n"
         "[script]\n"
-        f"{read_line}\n"
-        f"prep -top {top}\n"
+        + "\n".join(script) + "\n"
         "\n"
         "[files]\n"
         + "\n".join(filenames) + "\n"
@@ -326,6 +327,16 @@ def run_sby_job(workdir, files, top, depth, engine, sby_exe="sby",
     else:
         verdict = "ERROR"
     return verdict, frame, log
+
+
+def run_sby_job(workdir, files, top, depth, engine, sby_exe="sby",
+                read_opts="-formal"):
+    """Prove every assertion in a plain file set with `top` as the top module.
+    Thin wrapper over run_sby_script for the read/prep script every
+    property-level app uses."""
+    names = [name for name, _ in files]
+    script = [f"read {read_opts} " + " ".join(names), f"prep -top {top}"]
+    return run_sby_script(workdir, files, script, depth, engine, sby_exe)
 
 
 # ---------------------------------------------------------------------------
@@ -505,6 +516,265 @@ def app_vacuity(files, top, depth, engine, sby_exe):
 
 
 # ---------------------------------------------------------------------------
+# sequential equivalence checking (SEC)
+# ---------------------------------------------------------------------------
+
+def module_ports(files, top, workdir, yosys_exe="yosys"):
+    """Return {port_name: (direction, width)} for `top`, via yosys' own
+    elaboration -- so the interface we compare is the interface yosys sees,
+    not a regex guess at the Verilog header."""
+    os.makedirs(workdir, exist_ok=True)
+    names = []
+    for name, content in files:
+        with open(os.path.join(workdir, name), "w") as f:
+            f.write(content)
+        names.append(name)
+    out = os.path.join(workdir, "ports.json")
+    cmd = "; ".join([
+        "read_verilog -formal " + " ".join(names),
+        f"hierarchy -check -top {top}",
+        "proc",
+        f"write_json {out}",
+    ])
+    proc = subprocess.run([yosys_exe, "-q", "-p", cmd], cwd=workdir,
+                          capture_output=True, text=True)
+    if not os.path.exists(out):
+        raise RuntimeError(
+            f"yosys could not elaborate top module '{top}':\n"
+            + (proc.stdout + proc.stderr)[-2000:])
+    with open(out) as f:
+        design = json.load(f)
+    mod = design["modules"].get(top)
+    if mod is None:
+        raise RuntimeError(f"module '{top}' missing from the yosys design")
+    ports = {}
+    for pname, pdef in mod.get("ports", {}).items():
+        ports[pname] = (pdef["direction"], len(pdef["bits"]))
+    return ports
+
+
+def map_ports(gold_ports, gate_ports):
+    """Map gold ports onto gate ports by name.  Returns
+    (inputs, outputs, unmatched) where inputs/outputs are lists of
+    (name, width) present on BOTH sides with the same direction and width, and
+    unmatched lists every port that could not be paired -- reported, never
+    silently dropped: an unmapped output means the two designs were NOT
+    compared over their whole interface."""
+    inputs, outputs, unmatched = [], [], []
+    for name, (direction, width) in gold_ports.items():
+        other = gate_ports.get(name)
+        if other is None:
+            unmatched.append({"port": name, "side": "gold",
+                              "reason": "absent in gate"})
+            continue
+        if other[0] != direction or other[1] != width:
+            unmatched.append({
+                "port": name, "side": "both",
+                "reason": f"gold {direction}[{width}] vs "
+                          f"gate {other[0]}[{other[1]}]"})
+            continue
+        if direction == "input":
+            inputs.append((name, width))
+        elif direction == "output":
+            outputs.append((name, width))
+        else:
+            unmatched.append({"port": name, "side": "both",
+                              "reason": f"unsupported direction {direction}"})
+    for name in gate_ports:
+        if name not in gold_ports:
+            unmatched.append({"port": name, "side": "gate",
+                              "reason": "absent in gold"})
+    return inputs, outputs, unmatched
+
+
+def _decl(width, name):
+    return f"[{width - 1}:0] {name}" if width > 1 else name
+
+
+def build_sec_miter(gold_mod, gate_mod, inputs, outputs, latency,
+                    reset=None, reset_cycles=0, reset_active_low=False):
+    """Emit the SEC miter: both designs driven by the *same* free inputs, the
+    gold outputs delayed by `latency` cycles, and one assertion per output pair
+    that only fires once the pipeline is full.
+
+    A non-zero `latency` is how pre-vs-post pipelining / retiming is compared:
+    gate output at cycle t is required to equal gold output at cycle t-latency.
+    Any mismatch at any reachable cycle falsifies the assertion, so the verdict
+    is the engine's, not the generator's.
+    """
+    if not outputs:
+        raise ValueError("no output port pairs to compare -- nothing to prove")
+
+    clk_name = None
+    for name, width in inputs:
+        if width == 1 and name in ("clk", "clock", "i_clk", "clk_i"):
+            clk_name = name
+            break
+    if clk_name is None:
+        raise ValueError(
+            "could not identify a 1-bit clock input among "
+            + ", ".join(n for n, _ in inputs)
+            + " -- SEC needs a common clock for the two designs")
+
+    lines = ["`default_nettype none", "", "module sec_miter ("]
+    driven = {clk_name}
+    if reset is not None and reset_cycles > 0:
+        driven.add(reset)
+    free_inputs = [(n, w) for n, w in inputs if n not in driven]
+    port_decls = [f"    input wire {_decl(w, n)}" for n, w in
+                  [(clk_name, 1)] + free_inputs]
+    lines.append(",\n".join(port_decls))
+    lines.append(");")
+
+    # a driven, deterministic reset pulse so both designs start from the same
+    # architectural state (SEC compares behaviour after a common reset)
+    if reset is not None and reset_cycles > 0:
+        cw = max(1, (reset_cycles + 1).bit_length())
+        lines += [
+            f"    reg [{cw - 1}:0] rst_cnt = 0;",
+            f"    always @(posedge {clk_name})",
+            f"        if (rst_cnt < {reset_cycles}) rst_cnt <= rst_cnt + 1;",
+            f"    wire rst_active = (rst_cnt < {reset_cycles});",
+            f"    wire {reset} = "
+            + (f"~rst_active;" if reset_active_low else "rst_active;"),
+        ]
+
+    for n, w in outputs:
+        lines.append(f"    wire {_decl(w, 'gold_' + n)};")
+        lines.append(f"    wire {_decl(w, 'gate_' + n)};")
+
+    def inst(prefix, mod):
+        conns = [f".{n}({n})" for n, _ in inputs]
+        conns += [f".{n}({prefix}_{n})" for n, _ in outputs]
+        return f"    {mod} {prefix}_i (\n        " + \
+               ",\n        ".join(conns) + "\n    );"
+
+    lines.append(inst("gold", gold_mod))
+    lines.append(inst("gate", gate_mod))
+
+    # align the gold outputs to the gate's pipeline depth
+    aligned = {}
+    if latency > 0:
+        for n, w in outputs:
+            for stage in range(1, latency + 1):
+                src = f"gold_{n}" if stage == 1 else f"gold_{n}_d{stage - 1}"
+                lines.append(f"    reg {_decl(w, f'gold_{n}_d{stage}')};")
+                lines.append(f"    always @(posedge {clk_name})"
+                             f" gold_{n}_d{stage} <= {src};")
+            aligned[n] = f"gold_{n}_d{latency}"
+    else:
+        for n, _ in outputs:
+            aligned[n] = f"gold_{n}"
+
+    # comparison is masked until the alignment pipeline (and the reset pulse)
+    # has been flushed -- comparing undefined pipeline stages would be a false
+    # counterexample, not a real inequivalence
+    warmup = latency + (reset_cycles if reset is not None else 0)
+    if warmup > 0:
+        cw = max(1, (warmup + 1).bit_length())
+        lines += [
+            f"    reg [{cw - 1}:0] sec_cnt = 0;",
+            f"    always @(posedge {clk_name})",
+            f"        if (sec_cnt < {warmup}) sec_cnt <= sec_cnt + 1;",
+            f"    wire sec_valid = (sec_cnt >= {warmup});",
+        ]
+    else:
+        lines.append("    wire sec_valid = 1'b1;")
+
+    lines.append(f"    always @(posedge {clk_name}) begin")
+    for n, _ in outputs:
+        lines.append(
+            f"        sec_{n}: assert (!sec_valid || "
+            f"(gate_{n} == {aligned[n]}));")
+    lines.append("    end")
+    lines.append("endmodule")
+    lines.append("`default_nettype wire")
+    return "\n".join(lines) + "\n"
+
+
+def app_sec(gold_files, gate_files, gold_top, gate_top, depth, engine,
+            sby_exe, latency=0, reset=None, reset_cycles=0,
+            reset_active_low=False, yosys_exe="yosys", mode="prove"):
+    """Sequential equivalence check of two designs (RTL-vs-RTL, pre-vs-post
+    ECO, retiming, clock-gating).
+
+        mode prove  -> PASS means UNBOUNDED equivalence (an actual proof)
+        mode bmc    -> PASS means equivalence only up to `depth` cycles, and
+                       the verdict is reported as BOUNDED_EQUIVALENT so the
+                       weaker claim can never be read as a proof.
+    """
+    tmp = tempfile.mkdtemp(prefix="formalapps_sec_")
+    try:
+        gold_ports = module_ports(gold_files, gold_top,
+                                  os.path.join(tmp, "gold"), yosys_exe)
+        gate_ports = module_ports(gate_files, gate_top,
+                                  os.path.join(tmp, "gate"), yosys_exe)
+        inputs, outputs, unmatched = map_ports(gold_ports, gate_ports)
+
+        miter = build_sec_miter(
+            "__sec_gold", "__sec_gate", inputs, outputs, latency,
+            reset=reset, reset_cycles=reset_cycles,
+            reset_active_low=reset_active_low)
+
+        wd = os.path.join(tmp, "miter")
+        os.makedirs(wd, exist_ok=True)
+        files = []
+        gold_names, gate_names = [], []
+        for name, content in gold_files:
+            files.append(("gold_" + name, content))
+            gold_names.append("gold_" + name)
+        for name, content in gate_files:
+            files.append(("gate_" + name, content))
+            gate_names.append("gate_" + name)
+        files.append(("sec_miter.sv", miter))
+
+        # read each side separately and rename its top, so gold and gate may
+        # share module names (the pre/post-ECO case)
+        script = [
+            "read_verilog -formal " + " ".join(gold_names),
+            f"hierarchy -top {gold_top}",
+            "proc",
+            "design -stash gold",
+            "read_verilog -formal " + " ".join(gate_names),
+            f"hierarchy -top {gate_top}",
+            "proc",
+            "design -stash gate",
+            f"design -copy-from gold -as __sec_gold {gold_top}",
+            f"design -copy-from gate -as __sec_gate {gate_top}",
+            "read_verilog -formal sec_miter.sv",
+            "prep -top sec_miter",
+        ]
+        verdict, frame, log = run_sby_script(
+            wd, files, script, depth, engine, sby_exe, mode=mode)
+
+        if verdict == "PASS":
+            status = "EQUIVALENT" if mode == "prove" else "BOUNDED_EQUIVALENT"
+        elif verdict == "FAIL":
+            status = "NOT_EQUIVALENT"
+        else:
+            status = "ERROR"
+        return {
+            "app": "sec",
+            "gold_top": gold_top,
+            "gate_top": gate_top,
+            "latency": latency,
+            "depth": depth,
+            "engine": engine,
+            "proof_mode": mode,
+            "unbounded": mode == "prove",
+            "status": status,
+            "cex_depth": frame if status == "NOT_EQUIVALENT" else None,
+            "num_inputs_mapped": len(inputs),
+            "num_outputs_compared": len(outputs),
+            "outputs_compared": [n for n, _ in outputs],
+            "unmatched_ports": unmatched,
+            "interface_complete": not unmatched,
+        }
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
 # statement reconstruction helpers
 # ---------------------------------------------------------------------------
 
@@ -530,17 +800,68 @@ def main():
         prog="formalapps",
         description="Formal-verification apps (FPV / cover / UNR / vacuity) "
                     "on top of the sby core engine.")
-    ap.add_argument("mode", choices=["fpv", "cover", "unr", "vacuity"])
-    ap.add_argument("files", nargs="+", help="Verilog/SV source files")
-    ap.add_argument("--top", required=True, help="top module name")
+    ap.add_argument("mode", choices=["fpv", "cover", "unr", "vacuity", "sec"])
+    ap.add_argument("files", nargs="*", help="Verilog/SV source files")
+    ap.add_argument("--top", help="top module name")
     ap.add_argument("--depth", type=int, default=20,
                     help="bounded depth / engine unroll (default 20)")
-    ap.add_argument("--engine", default="abc pdr",
-                    help="sby engine line (default: 'abc pdr')")
+    ap.add_argument("--engine", default=None,
+                    help="sby engine line (default: 'abc pdr' for an unbounded "
+                         "proof, 'abc bmc3' for a bounded --bounded run)")
     ap.add_argument("--sby", default="sby", help="path to the sby executable")
+    ap.add_argument("--yosys", default="yosys", help="path to yosys (sec)")
     ap.add_argument("--json", metavar="FILE", help="write JSON report here")
+    # sec
+    ap.add_argument("--gold", nargs="+", metavar="FILE",
+                    help="sec: reference design source files")
+    ap.add_argument("--gate", nargs="+", metavar="FILE",
+                    help="sec: implementation design source files")
+    ap.add_argument("--gold-top", help="sec: reference top module")
+    ap.add_argument("--gate-top", help="sec: implementation top module")
+    ap.add_argument("--latency", type=int, default=0,
+                    help="sec: cycles the implementation lags the reference")
+    ap.add_argument("--reset", metavar="PORT",
+                    help="sec: reset input driven active for --reset-cycles")
+    ap.add_argument("--reset-cycles", type=int, default=0,
+                    help="sec: length of the common reset pulse")
+    ap.add_argument("--reset-active-low", action="store_true",
+                    help="sec: the reset port is active-low")
+    ap.add_argument("--bounded", action="store_true",
+                    help="sec: bmc instead of an unbounded proof; the report "
+                         "then says BOUNDED_EQUIVALENT, never EQUIVALENT")
     args = ap.parse_args()
 
+    # PDR is an unbounded safety engine and rejects bmc mode; bmc3 is the
+    # bounded one.  Only the default is mode-dependent -- an explicit --engine
+    # is always honoured as given.
+    if args.engine is None:
+        args.engine = "abc bmc3" if args.bounded else "abc pdr"
+
+    if args.mode == "sec":
+        if not (args.gold and args.gate and args.gold_top and args.gate_top):
+            ap.error("sec requires --gold/--gate and --gold-top/--gate-top")
+        gold_files, _ = _load_sources(args.gold)
+        gate_files, _ = _load_sources(args.gate)
+        report = app_sec(
+            gold_files, gate_files, args.gold_top, args.gate_top,
+            args.depth, args.engine, args.sby,
+            latency=args.latency, reset=args.reset,
+            reset_cycles=args.reset_cycles,
+            reset_active_low=args.reset_active_low,
+            yosys_exe=args.yosys,
+            mode="bmc" if args.bounded else "prove")
+        text = json.dumps(report, indent=2)
+        print(text)
+        if args.json:
+            with open(args.json, "w") as f:
+                f.write(text + "\n")
+        return 0 if report["status"] in ("EQUIVALENT",
+                                         "BOUNDED_EQUIVALENT") else 1
+
+    if not args.top:
+        ap.error(f"{args.mode} requires --top")
+    if not args.files:
+        ap.error(f"{args.mode} requires source files")
     files, _ = _load_sources(args.files)
 
     if args.mode == "fpv":

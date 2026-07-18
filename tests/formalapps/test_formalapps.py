@@ -150,10 +150,77 @@ def test_vacuity():
           g["v_gated"]["vacuous"] is False)
 
 
+# ---------------------------------------------------------------------------
+# V42 -- Sequential equivalence checking (SEC)
+# ---------------------------------------------------------------------------
+def run_sec(gate, latency=0, extra=()):
+    cmd = [sys.executable, TOOL, "sec",
+           "--gold", "sec_gold.sv", "--gate", gate,
+           "--gold-top", "seq_gold", "--gate-top", "seq_gate",
+           "--reset", "rst", "--reset-cycles", "2",
+           "--latency", str(latency), "--depth", str(DEPTH)] + list(extra)
+    proc = subprocess.run(cmd, cwd=HERE, capture_output=True, text=True)
+    try:
+        return json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        print(f"  ! sec did not emit JSON for {gate}:")
+        print(proc.stdout[-2000:])
+        print(proc.stderr[-2000:])
+        raise
+
+
+def test_sec():
+    print("[V42] Sequential equivalence checking (SEC)")
+    onehot = run_sec("sec_gate_onehot.sv")
+    ecobug = run_sec("sec_gate_eco_bug.sv")
+    pipe0 = run_sec("sec_gate_pipe.sv", latency=0)
+    pipe1 = run_sec("sec_gate_pipe.sv", latency=1)
+    drift = run_sec("sec_gate_iface_drift.sv")
+    bounded = run_sec("sec_gate_onehot.sv", extra=["--bounded"])
+
+    # different state encoding (binary counter vs one-hot) is still proven
+    # equivalent -- the sequential part of SEC, which bit-level CEC cannot do
+    check("sec.onehot.EQUIVALENT", onehot["status"] == "EQUIVALENT", onehot)
+    check("sec.onehot.unbounded", onehot["unbounded"] is True)
+    check("sec.onehot.interface_complete",
+          onehot["interface_complete"] is True and
+          onehot["num_outputs_compared"] == 1, onehot)
+
+    # a dropped enable in the implementation is caught with a cex
+    check("sec.ecobug.NOT_EQUIVALENT",
+          ecobug["status"] == "NOT_EQUIVALENT", ecobug)
+    check("sec.ecobug.has_cex_depth",
+          isinstance(ecobug["cex_depth"], int), ecobug)
+
+    # latency alignment: the SAME implementation is inequivalent at latency 0
+    # and equivalent at latency 1.  Nothing but a real comparison of the two
+    # state trajectories can produce this flip -- a driver that rubber-stamped
+    # verdicts would have to give the same answer for both runs.
+    check("sec.pipe.latency0.NOT_EQUIVALENT",
+          pipe0["status"] == "NOT_EQUIVALENT", pipe0)
+    check("sec.pipe.latency1.EQUIVALENT",
+          pipe1["status"] == "EQUIVALENT", pipe1)
+    check("sec.flip.latency_alignment",
+          pipe0["status"] == "NOT_EQUIVALENT" and
+          pipe1["status"] == "EQUIVALENT")
+
+    # partial interface coverage is DISCLOSED, not silently ignored
+    check("sec.drift.interface_incomplete",
+          drift["interface_complete"] is False, drift)
+    check("sec.drift.names_unmatched_port",
+          any(u["port"] == "parity" for u in drift["unmatched_ports"]), drift)
+
+    # honesty: a bounded run may never claim an unbounded proof
+    check("sec.bounded.BOUNDED_EQUIVALENT",
+          bounded["status"] == "BOUNDED_EQUIVALENT", bounded)
+    check("sec.bounded.not_unbounded", bounded["unbounded"] is False, bounded)
+
+
 def main():
     test_fpv()
     test_unr()
     test_vacuity()
+    test_sec()
     print()
     print(f"formalapps gates: {len(_passes)} passed, {len(_fails)} failed")
     if _fails:
