@@ -87,8 +87,44 @@ def test_fpv():
           f["p_within"]["status"] == "PROVEN")
 
 
+# ---------------------------------------------------------------------------
+# V24 / V26 -- Formal cover reachability + UNR signed exclusions
+# ---------------------------------------------------------------------------
+def test_unr():
+    print("[V24/V26] Formal cover / unreachability (UNR)")
+    mod5 = run("unr", ["unr_mod5.sv"], "bins")
+    mod7 = run("unr", ["unr_mod7.sv"], "bins")
+    c5 = matrix_by_name(mod5, "cover")
+    c7 = matrix_by_name(mod7, "cover")
+
+    # mod-5: bin@2 reachable (witness), bin@6 provably unreachable -> exclusion
+    check("unr.mod5.cov_v2.REACHABLE", c5["cov_v2"]["status"] == "REACHABLE")
+    check("unr.mod5.cov_v2.has_witness",
+          isinstance(c5["cov_v2"]["witness_depth"], int))
+    check("unr.mod5.cov_v6.UNREACHABLE",
+          c5["cov_v6"]["status"] == "UNREACHABLE")
+    check("unr.mod5.cov_v6.signed_exclusion",
+          "cov_v6" in mod5.get("signed_exclusions", []))
+    check("unr.mod5.exactly_one_exclusion",
+          mod5["num_unreachable"] == 1 and mod5["num_reachable"] == 1,
+          mod5)
+
+    # mod-7: bin@6 now REACHABLE -> must NOT be excluded (proves the tool
+    # actually proves unreachability instead of rubber-stamping exclusions)
+    check("unr.mod7.cov_v6.REACHABLE", c7["cov_v6"]["status"] == "REACHABLE")
+    check("unr.mod7.cov_v6.NOT_excluded",
+          "cov_v6" not in mod7.get("signed_exclusions", []))
+    check("unr.mod7.zero_exclusions", mod7["num_unreachable"] == 0, mod7)
+
+    # FAIL->PASS flip: same bin UNREACHABLE(excluded) -> REACHABLE(witness)
+    check("unr.flip.cov_v6.exclusion_to_reachable",
+          c5["cov_v6"]["status"] == "UNREACHABLE" and
+          c7["cov_v6"]["status"] == "REACHABLE")
+
+
 def main():
     test_fpv()
+    test_unr()
     print()
     print(f"formalapps gates: {len(_passes)} passed, {len(_fails)} failed")
     if _fails:
