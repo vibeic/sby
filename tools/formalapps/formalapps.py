@@ -57,6 +57,10 @@
 #            every reachable one as a sink or not.  (commercial: VC Formal AEP
 #            / JasperGold Superlint / AutoProve.)
 #
+#   conn     Formal connectivity: prove a connectivity map's pin-to-pin routes,
+#            each under its own condition and fixed latency.  (commercial: VC
+#            Formal CC / JasperGold Connectivity.)
+#
 #   aip      Assertion IP: a reusable protocol property library bound to the
 #            DUT by interface detection, with the other side's obligations
 #            assumed, the DUT's asserted, and cover points that keep the
@@ -1569,6 +1573,103 @@ def app_aep(files, top, depth, engine, sby_exe, clk="clk", rst=None,
 
 
 # ---------------------------------------------------------------------------
+# formal connectivity checking (CC)
+# ---------------------------------------------------------------------------
+#
+# At SoC scale most "wiring" is not a wire: a pin reaches a core through muxes,
+# retiming registers and mode logic, and the question "is pad 3 actually
+# connected to the core input in test mode" stops being answerable by reading
+# the netlist.  A connectivity map states the intent -- destination, source,
+# the condition it holds under, and how many cycles late it arrives -- and each
+# entry becomes one labeled, independently-provable obligation.
+#
+# Each obligation is an ordinary assert proven by the same per-property FPV
+# isolation as everything else here, so one broken route can neither mask nor
+# be masked by another, and a violation comes back with a counterexample rather
+# than a diff.
+
+def build_conn_statements(connections, clk):
+    """Turn a connectivity map into (decls, statements, meta).
+
+    Each entry is  dst == src  under an optional condition, optionally after a
+    fixed latency.  A latency entry registers the source that many times and
+    compares against the delayed copy, with the comparison masked until the
+    delay chain has flushed -- comparing an unflushed pipeline would be a false
+    counterexample, not a broken route.
+    """
+    decls, stmts, meta = [], [], []
+    max_lat = max((int(c.get("latency", 0)) for c in connections), default=0)
+    if max_lat:
+        cw = max(1, (max_lat + 1).bit_length())
+        decls += [
+            f"    reg [{cw - 1}:0] conn_cnt = 0;",
+            f"    always @(posedge {clk})",
+            f"        if (conn_cnt < {max_lat}) conn_cnt <= conn_cnt + 1;",
+            f"    wire conn_ready = (conn_cnt >= {max_lat});",
+        ]
+    for i, c in enumerate(connections):
+        if "src" not in c or "dst" not in c:
+            raise ValueError(f"connection {i} needs both 'src' and 'dst'")
+        name = c.get("name") or f"c{i}"
+        label = f"conn_{name}"
+        src, dst = c["src"], c["dst"]
+        lat = int(c.get("latency", 0))
+        width = int(c.get("width", 1))
+        when = c.get("when")
+
+        observed = src
+        for stage in range(1, lat + 1):
+            reg = f"{label}_d{stage}"
+            decls += [
+                f"    reg {_decl(width, reg)};",
+                f"    always @(posedge {clk}) {reg} <= {observed};",
+            ]
+            observed = reg
+
+        guard = []
+        if lat:
+            guard.append("conn_ready")
+        if when:
+            guard.append(f"({when})")
+        cond = " && ".join(guard) if guard else "1'b1"
+        stmts.append(f"{label}: assert (!({cond}) || ({dst} == {observed}));")
+        meta.append({"connection": name, "src": src, "dst": dst,
+                     "when": when, "latency": lat, "property": label})
+    return decls, stmts, meta
+
+
+def app_conn(files, top, connmap, depth, engine, sby_exe, clk="clk"):
+    """Prove every entry of a connectivity map against the design."""
+    connections = connmap.get("connections", [])
+    if not connections:
+        raise ValueError("connectivity map has no 'connections'")
+    clk = connmap.get("clk", clk)
+    decls, stmts, meta = build_conn_statements(connections, clk)
+    fpv = app_fpv(inject_statements(files, top, stmts, clk, decls),
+                  top, depth, engine, sby_exe)
+    status = {r["property"]: r for r in fpv["matrix"]}
+
+    routes = []
+    for m in meta:
+        r = status.get(m["property"], {})
+        routes.append(dict(m, status=r.get("status", "MISSING"),
+                           cex_depth=r.get("cex_depth")))
+    broken = [r for r in routes if r["status"] != "PROVEN"]
+    return {
+        "app": "conn",
+        "top": top,
+        "depth": depth,
+        "engine": engine,
+        "num_connections": len(routes),
+        "num_proven": sum(1 for r in routes if r["status"] == "PROVEN"),
+        "num_broken": len(broken),
+        "all_connected": not broken and bool(routes),
+        "broken": [r["connection"] for r in broken],
+        "connections": routes,
+    }
+
+
+# ---------------------------------------------------------------------------
 # statement reconstruction helpers
 # ---------------------------------------------------------------------------
 
@@ -1596,7 +1697,7 @@ def main():
                     "on top of the sby core engine.")
     ap.add_argument("mode",
                     choices=["fpv", "cover", "unr", "vacuity", "sec",
-                             "frv", "aip", "aep"])
+                             "frv", "aip", "aep", "conn"])
     ap.add_argument("files", nargs="*", help="Verilog/SV source files")
     ap.add_argument("--top", help="top module name")
     ap.add_argument("--depth", type=int, default=20,
@@ -1641,6 +1742,8 @@ def main():
                          "left except through reset'")
     ap.add_argument("--rst-active-low", action="store_true",
                     help="aep: the reset port is active-low")
+    ap.add_argument("--conn", metavar="FILE",
+                    help="conn: connectivity-map JSON (the intent to prove)")
     ap.add_argument("--max-state-bits", type=int, default=5,
                     help="aep: widest state register to enumerate (default 5)")
     ap.add_argument("--reset-active-low", action="store_true",
@@ -1683,7 +1786,14 @@ def main():
         ap.error(f"{args.mode} requires source files")
     files, _ = _load_sources(args.files)
 
-    if args.mode == "aep":
+    if args.mode == "conn":
+        if not args.conn:
+            ap.error("conn requires --conn")
+        with open(args.conn) as f:
+            connmap = json.load(f)
+        report = app_conn(files, args.top, connmap, args.depth, args.engine,
+                          args.sby, clk=args.clk)
+    elif args.mode == "aep":
         report = app_aep(files, args.top, args.depth, args.engine, args.sby,
                          clk=args.clk, rst=args.rst,
                          rst_active_low=args.rst_active_low,
@@ -1733,6 +1843,8 @@ def main():
         return 0 if report["compliant"] else 1
     if args.mode == "aep":
         return 1 if report["findings"] else 0
+    if args.mode == "conn":
+        return 0 if report["all_connected"] else 1
     if args.mode == "vacuity":
         return 1 if report["num_vacuous"] else 0
     return 0

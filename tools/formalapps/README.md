@@ -28,7 +28,33 @@ driver cannot fabricate either.
 | `sec`     | Sequential equivalence: prove two designs equivalent over their whole interface — different state encoding, pre-vs-post ECO, retiming, clock gating, and (with `--latency`) different pipeline depth | JasperGold SEC · VC Formal SEQ · Questa SLEC · OneSpin EC |
 | `frv`     | Formal register verification: prove a register map's RW/RO/W1C/W1S/RC field semantics, reset values and address decode against the DUT's own bus | VC Formal FRV · JasperGold CSR |
 | `aep`     | Auto-extracted structural properties: find the control state with no spec input, then classify every encoding reachable / dead and every reachable one as a sink or not | VC Formal AEP · JasperGold Superlint/AutoProve |
+| `conn`    | Formal connectivity: prove a connectivity map's pin-to-pin routes, each under its own condition and latency | VC Formal CC · JasperGold Connectivity |
 | `aip`     | Assertion IP: a reusable protocol property library bound to the DUT by interface detection, with the other side's obligations assumed and the DUT's asserted | VC Formal AIP · JasperGold AIP · Questa QVIP |
+
+### `conn` — formal connectivity checking
+
+At SoC scale most "wiring" is not a wire: a pin reaches a core through muxes,
+retiming registers and mode logic, and *"is pad 3 actually connected to the
+core input in test mode"* stops being answerable by reading the netlist.  A
+connectivity map states the intent and each entry becomes one labeled,
+independently-provable obligation.
+
+```
+formalapps conn soc.v --top soc_top --conn conn_map.json
+```
+
+```json
+{"clk": "clk", "connections": [
+  {"name":"mode1_pad1","dst":"core_a","src":"pad_in[1]","when":"sel == 2'd1"},
+  {"name":"retimed","dst":"scan_q","src":"scan_d","latency":1}
+]}
+```
+
+`when` scopes the obligation to a mode, so the same destination can carry a
+different route per mode and a mis-route is localised to the *condition*.
+`latency N` registers the source N times and compares against the delayed copy,
+masked until the delay chain has flushed — comparing an unflushed pipeline
+would be a false counterexample, not a broken route.
 
 ### `aep` — auto-extracted structural properties
 
@@ -175,13 +201,15 @@ formalapps frv     csr.sv        --top TOP  --regmap regmap.json
 formalapps sec  --gold ref.v --gate impl.v --gold-top REF --gate-top IMPL
 formalapps aip     dut.v         --top TOP  --protocol apb --role completer
 formalapps aep     dut.v         --top TOP  --rst rst
+formalapps conn    soc.v         --top TOP  --conn conn_map.json
 ```
 
 Exit status is CI-friendly: `fpv` and `frv` return non-zero if any property or
 contract is not proved; `vacuity` returns non-zero if any property is vacuous;
 `sec` returns non-zero unless the designs are equivalent; `aip` returns
 non-zero unless the DUT is compliant *and* the checks are non-vacuous; `aep`
-returns non-zero if it found anything.
+returns non-zero if it found anything; `conn` returns non-zero unless every
+route in the map is proven.
 
 ## Gate
 

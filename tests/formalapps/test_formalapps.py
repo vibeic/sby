@@ -486,6 +486,56 @@ def test_aep():
           unconstrained["num_dead_encodings"])
 
 
+# ---------------------------------------------------------------------------
+# V28 -- Formal connectivity checking (CC)
+# ---------------------------------------------------------------------------
+def run_conn(design, connmap="conn_map.json"):
+    cmd = [sys.executable, TOOL, "conn", design, "--top", "soc_top",
+           "--conn", connmap, "--depth", str(DEPTH)]
+    proc = subprocess.run(cmd, cwd=HERE, capture_output=True, text=True)
+    try:
+        return json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        print(f"  ! conn did not emit JSON for {design}:")
+        print(proc.stdout[-2000:])
+        print(proc.stderr[-2000:])
+        raise
+
+
+def test_conn():
+    print("[V28] Formal connectivity checking")
+    good = run_conn("conn_soc_good.sv")
+    bug = run_conn("conn_soc_bug.sv")
+    lat0 = run_conn("conn_soc_good.sv", "conn_map_lat0.json")
+    g = {c["connection"]: c for c in good["connections"]}
+    b = {c["connection"]: c for c in bug["connections"]}
+
+    # every route in the map proves: two conditional mux routes, a direct
+    # route, a tie-off, and a route that arrives a cycle late
+    check("conn.good.all_connected", good["all_connected"] is True, good)
+    check("conn.good.route_count",
+          good["num_connections"] == 5 and good["num_proven"] == 5, good)
+
+    # ISOLATION: the mis-route is localised to the CONDITION, not just the
+    # destination -- the same destination under the other mode still proves
+    check("conn.bug.exactly_the_misrouted_mode",
+          bug["broken"] == ["mode1_pad1"], bug["broken"])
+    check("conn.bug.same_dst_other_mode_still_proven",
+          b["mode0_pad0"]["status"] == "PROVEN", b["mode0_pad0"])
+    check("conn.bug.has_cex_depth",
+          isinstance(b["mode1_pad1"]["cex_depth"], int), b["mode1_pad1"])
+    check("conn.bug.unrelated_routes_unaffected",
+          all(b[k]["status"] == "PROVEN"
+              for k in ("direct_pad2", "tieoff", "retimed_scan")), bug)
+
+    # the latency claim is load-bearing: asserting the SAME registered path is
+    # combinational falsifies it, so `latency` is really modelled rather than
+    # being decoration on a comparison that would pass either way
+    check("conn.latency_is_load_bearing",
+          g["retimed_scan"]["status"] == "PROVEN" and
+          lat0["connections"][0]["status"] == "FALSIFIED", lat0)
+
+
 def main():
     test_fpv()
     test_unr()
@@ -494,6 +544,7 @@ def main():
     test_frv()
     test_aip()
     test_aep()
+    test_conn()
     print()
     print(f"formalapps gates: {len(_passes)} passed, {len(_fails)} failed")
     if _fails:
