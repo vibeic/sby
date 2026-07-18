@@ -122,9 +122,38 @@ def test_unr():
           c7["cov_v6"]["status"] == "REACHABLE")
 
 
+# ---------------------------------------------------------------------------
+# V30 -- Vacuity / dead-antecedent detection
+# ---------------------------------------------------------------------------
+def test_vacuity():
+    print("[V30] Vacuity / dead-antecedent detection")
+    bad = run("vacuity", ["vacuity_bad.sv"], "gated")
+    good = run("vacuity", ["vacuity_good.sv"], "gated")
+    b = matrix_by_name(bad, "property")
+    g = matrix_by_name(good, "property")
+
+    # over-constrained: antecedent unreachable -> vacuous pass flagged
+    check("vac.bad.v_gated.vacuous", b["v_gated"]["vacuous"] is True)
+    check("vac.bad.v_gated.ANTECEDENT_UNREACHABLE",
+          b["v_gated"]["status"] == "ANTECEDENT_UNREACHABLE")
+    check("vac.bad.num_vacuous==1", bad["num_vacuous"] == 1)
+
+    # fixed: antecedent reachable -> non-vacuous
+    check("vac.good.v_gated.non_vacuous", g["v_gated"]["vacuous"] is False)
+    check("vac.good.v_gated.ANTECEDENT_REACHABLE",
+          g["v_gated"]["status"] == "ANTECEDENT_REACHABLE")
+    check("vac.good.num_vacuous==0", good["num_vacuous"] == 0)
+
+    # FAIL->PASS flip: vacuous -> non-vacuous across the fix
+    check("vac.flip.vacuous_to_live",
+          b["v_gated"]["vacuous"] is True and
+          g["v_gated"]["vacuous"] is False)
+
+
 def main():
     test_fpv()
     test_unr()
+    test_vacuity()
     print()
     print(f"formalapps gates: {len(_passes)} passed, {len(_fails)} failed")
     if _fails:
