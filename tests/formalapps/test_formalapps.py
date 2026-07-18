@@ -466,6 +466,14 @@ def test_aep():
     check("aep.dead_state.cascading_deadlock_found",
           d[2]["terminal"] is True and g[2]["terminal"] is False, d[2])
 
+    # NEGATIVE CONTROL: an accumulator is a register but not control state.
+    # A detector that flagged every flip-flop would report the 256 "dead
+    # encodings" of this 8-bit register; the real one reports nothing.
+    datapath = run_aep("aep_datapath.sv", rst)
+    check("aep.datapath.no_state_registers",
+          datapath["num_state_registers"] == 0 and
+          datapath["findings"] == [], datapath)
+
     # HONESTY: without a reset the initial state is free, so every encoding is
     # trivially reachable at depth 1 -- the report says the analysis was
     # unconstrained instead of quietly reporting a clean design
