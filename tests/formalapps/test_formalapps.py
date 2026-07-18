@@ -216,11 +216,80 @@ def test_sec():
     check("sec.bounded.not_unbounded", bounded["unbounded"] is False, bounded)
 
 
+# ---------------------------------------------------------------------------
+# V27 -- Formal CSR / register verification (FRV)
+# ---------------------------------------------------------------------------
+def run_frv(design):
+    cmd = [sys.executable, TOOL, "frv", design, "--top", "csr",
+           "--regmap", "frv_regmap.json", "--depth", str(DEPTH)]
+    proc = subprocess.run(cmd, cwd=HERE, capture_output=True, text=True)
+    try:
+        return json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        print(f"  ! frv did not emit JSON for {design}:")
+        print(proc.stdout[-2000:])
+        print(proc.stderr[-2000:])
+        raise
+
+
+def contracts_by_key(report):
+    return {f"{c['register']}.{c['field']}:{c['contract']}": c
+            for c in report["contracts"]}
+
+
+def test_frv():
+    print("[V27] Formal CSR / register verification (FRV)")
+    fixed = run_frv("frv_csr_fixed.sv")
+    buggy = run_frv("frv_csr_buggy.sv")
+    alias = run_frv("frv_csr_alias.sv")
+    f = contracts_by_key(fixed)
+    b = contracts_by_key(buggy)
+
+    # the compliant CSR proves its whole map: 5 fields x 2 contracts
+    check("frv.fixed.all_proved", fixed["all_proved"] is True, fixed)
+    check("frv.fixed.contract_count",
+          fixed["num_fields"] == 5 and fixed["num_contracts"] == 10, fixed)
+    check("frv.fixed.zero_violations", fixed["num_violated"] == 0, fixed)
+
+    # each injected fault falsifies exactly the contract it breaks
+    check("frv.buggy.RO_field_writable",
+          b["ctrl.mode:value"]["status"] == "FALSIFIED", b["ctrl.mode:value"])
+    check("frv.buggy.W1C_implemented_as_RW",
+          b["stat.err:value"]["status"] == "FALSIFIED", b["stat.err:value"])
+    check("frv.buggy.RC_never_cleared",
+          b["stat.ovf:value"]["status"] == "FALSIFIED", b["stat.ovf:value"])
+    check("frv.buggy.wrong_reset_value",
+          b["cfg.thr:reset"]["status"] == "FALSIFIED", b["cfg.thr:reset"])
+    check("frv.buggy.violation_count", buggy["num_violated"] == 5, buggy)
+    check("frv.buggy.has_cex_depths",
+          all(isinstance(b[k]["cex_depth"], int) for k in buggy["violated"]),
+          buggy["violated"])
+
+    # ISOLATION: the one field that is correct in the buggy design still
+    # proves, and its RO neighbour in the same register does not drag it down
+    check("frv.buggy.ctrl_en.still_PROVEN",
+          b["ctrl.en:value"]["status"] == "PROVEN" and
+          b["ctrl.en:reset"]["status"] == "PROVEN", b["ctrl.en:value"])
+
+    # a pure address-decode fault falsifies exactly one contract -- proving
+    # the value contract really does cover decode, and nothing else moved
+    check("frv.alias.exactly_one_violation",
+          alias["num_violated"] == 1 and
+          alias["violated"] == ["cfg.thr:value"], alias["violated"])
+
+    # FAIL->PASS: every contract broken in the buggy CSR proves in the fixed
+    # one, with the same register map and the same engine
+    check("frv.flip.buggy_to_fixed",
+          all(f[k]["status"] == "PROVEN" for k in buggy["violated"]) and
+          buggy["num_violated"] == 5 and fixed["num_violated"] == 0)
+
+
 def main():
     test_fpv()
     test_unr()
     test_vacuity()
     test_sec()
+    test_frv()
     print()
     print(f"formalapps gates: {len(_passes)} passed, {len(_fails)} failed")
     if _fails:

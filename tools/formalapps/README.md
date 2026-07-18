@@ -4,8 +4,8 @@
 tools ship (JasperGold / VC Formal / Questa Formal) on top of the sby core
 engine, wiring capabilities that stock sby only exposes as raw engine modes.
 
-All four apps reduce to a single honest engine primitive that needs **no
-external SMT solver** — it runs on the owned `abc` PDR/BMC engine:
+The property-level apps reduce to a single honest engine primitive that needs
+**no external SMT solver** — it runs on the owned `abc` PDR/BMC engine:
 
 ```
 reach(cond)  ==  falsify  assert(!cond)
@@ -25,6 +25,59 @@ driver cannot fabricate either.
 | `cover`   | Formal cover / reachability: each `cover` point reachable (with witness depth) or provably unreachable | JasperGold cover · VC Formal FTA |
 | `unr`     | Formal-coverage / unreachability (FCA/UNR): report each provably-unreachable bin as a **signed coverage exclusion** | VC Formal FCA · JasperGold UNR · Questa CoverCheck |
 | `vacuity` | Vacuity / dead-antecedent: for each `A \|-> B` prove whether the antecedent `A` is reachable at all; an unreachable antecedent means the property passes only vacuously | JasperGold vacuity · VC Formal |
+| `sec`     | Sequential equivalence: prove two designs equivalent over their whole interface — different state encoding, pre-vs-post ECO, retiming, clock gating, and (with `--latency`) different pipeline depth | JasperGold SEC · VC Formal SEQ · Questa SLEC · OneSpin EC |
+| `frv`     | Formal register verification: prove a register map's RW/RO/W1C/W1S/RC field semantics, reset values and address decode against the DUT's own bus | VC Formal FRV · JasperGold CSR |
+
+### `sec` — sequential equivalence
+
+The two designs are read separately and their tops renamed, so gold and gate
+may share a module name (the pre/post-ECO case).  They are then driven from one
+set of free inputs, and each output pair is asserted equal at every reachable
+cycle.  The interface comes from yosys' own elaboration, and every port that
+cannot be paired by name + direction + width is listed in `unmatched_ports`
+with `interface_complete: false` — a run that compared only part of the
+interface can never read as a clean proof.
+
+```
+formalapps sec --gold ref.v --gate impl.v --gold-top REF --gate-top IMPL \
+               [--latency N] [--reset rst --reset-cycles 2] [--bounded]
+```
+
+`--latency N` requires `gate(t) == gold(t-N)`, with the comparison masked until
+the alignment pipeline and the reset pulse have flushed — this is how a design
+that gained a pipeline stage is compared.  `--bounded` runs bmc instead of pdr
+and reports `BOUNDED_EQUIVALENT`, never `EQUIVALENT`, so the weaker claim
+cannot be misread as a proof.
+
+### `frv` — formal register verification
+
+The register map is the contract; the checker is a shadow model of it, and
+every assertion compares the DUT's **bus-observable** read data against that
+shadow — nothing is asserted about the model alone.  Two independently-provable
+contracts are emitted per field: `reset` (the field reads back its reset value
+on the first cycle after reset) and `value` (every read returns what the access
+type says it should, which also proves address decode, since the shadow only
+responds to that field's address).
+
+```
+formalapps frv csr.v --top csr --regmap regmap.json [--frv-reset-cycles 2]
+```
+
+```json
+{
+  "interface": {"clk":"clk","rst":"rst","addr":"addr","wdata":"wdata",
+                "rdata":"rdata","write":"wr","read":"rd"},
+  "registers": [
+    {"name":"stat","address":1,"fields":[
+      {"name":"err","lsb":0,"width":1,"access":"W1C","reset":0,
+       "hw_set":"hw_err"}]}
+  ]
+}
+```
+
+Access types are `RW`, `RO`, `W1C`, `W1S`, `RC`.  A field hardware can also
+drive declares `hw_set`, an expression over the DUT's inputs; update precedence
+in the contract is **reset > hw_set > software effect**.
 
 ## Input contract
 
@@ -50,10 +103,13 @@ formalapps fpv     design.sv ...  --top TOP [--depth N] [--engine "abc pdr"]
 formalapps cover   design.sv ...  --top TOP
 formalapps unr     design.sv ...  --top TOP
 formalapps vacuity design.sv ...  --top TOP  [--json report.json]
+formalapps frv     csr.sv        --top TOP  --regmap regmap.json
+formalapps sec  --gold ref.v --gate impl.v --gold-top REF --gate-top IMPL
 ```
 
-Exit status is CI-friendly: `fpv` returns non-zero if any property is not
-proved; `vacuity` returns non-zero if any property is vacuous.
+Exit status is CI-friendly: `fpv` and `frv` return non-zero if any property or
+contract is not proved; `vacuity` returns non-zero if any property is vacuous;
+`sec` returns non-zero unless the designs are equivalent.
 
 ## Gate
 
