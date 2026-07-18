@@ -52,6 +52,11 @@
 #            W1S/RC field semantics, reset values and address decode against
 #            the DUT's own bus.  (commercial: VC Formal FRV / JasperGold CSR.)
 #
+#   aep      Auto-extracted structural properties: find the control state with
+#            NO spec input, then classify every encoding reachable or dead, and
+#            every reachable one as a sink or not.  (commercial: VC Formal AEP
+#            / JasperGold Superlint / AutoProve.)
+#
 #   aip      Assertion IP: a reusable protocol property library bound to the
 #            DUT by interface detection, with the other side's obligations
 #            assumed, the DUT's asserted, and cover points that keep the
@@ -1289,6 +1294,281 @@ def app_aip(files, top, protocol, role, depth, engine, sby_exe, clk="clk",
 
 
 # ---------------------------------------------------------------------------
+# auto-extracted structural properties (AEP)
+# ---------------------------------------------------------------------------
+#
+# Properties that are always worth proving and need NO spec input at all: the
+# tool walks the elaborated design, finds the control state, and asks the
+# engine two questions about every encoding of it.
+#
+#     is this encoding reachable at all?     unreachable => dead encoding, and
+#                                            a signed coverage exclusion (V26)
+#     can the design ever leave it?          it cannot   => the state is a sink
+#                                            (deadlock) reachable only out of
+#                                            reset
+#
+# Both reduce to the same reachability primitive the other apps use, so every
+# finding is the engine's, not the detector's.  The detector only decides WHAT
+# to ask about; a false candidate costs a few proofs, never a false finding.
+#
+# NB yosys' own `fsm_detect` is not usable here: it answers "would recoding
+# this register pay off", not "is this the control state" -- it declines
+# registers that carry an initialization value, which is most reset-less formal
+# RTL.  So the candidate detector below is structural and independent of it.
+
+_DFF_TYPES = ("$dff", "$dffe", "$adff", "$adffe", "$sdff", "$sdffe",
+              "$aldff", "$aldffe", "$dffsr", "$dffsre")
+
+
+def detect_state_registers(files, top, workdir, yosys_exe="yosys",
+                           min_bits=2, max_bits=5):
+    """Find candidate control-state registers in the elaborated design.
+
+    A candidate is a named net that is (a) the Q of a flip-flop and (b) decoded
+    -- compared for equality, or used as a mux/case selector.  That is the
+    structural signature of control state as opposed to a datapath register.
+    Returns a list of {name, width, values} sorted by name.
+    """
+    os.makedirs(workdir, exist_ok=True)
+    names = []
+    for name, content in files:
+        with open(os.path.join(workdir, name), "w") as f:
+            f.write(content)
+        names.append(name)
+    out = os.path.join(workdir, "netlist.json")
+    cmd = "; ".join([
+        "read_verilog -formal " + " ".join(names),
+        f"hierarchy -check -top {top}",
+        "proc",
+        "opt_clean",
+        f"write_json {out}",
+    ])
+    proc = subprocess.run([yosys_exe, "-q", "-p", cmd], cwd=workdir,
+                          capture_output=True, text=True)
+    if not os.path.exists(out):
+        raise RuntimeError(
+            f"yosys could not elaborate '{top}':\n"
+            + (proc.stdout + proc.stderr)[-2000:])
+    with open(out) as f:
+        mod = json.load(f)["modules"][top]
+
+    # every bit vector that comes out of a flip-flop
+    reg_bits = set()
+    for cell in mod.get("cells", {}).values():
+        if cell["type"] in _DFF_TYPES:
+            q = cell["connections"].get("Q", [])
+            reg_bits.add(tuple(q))
+
+    # every bit that is decoded somewhere
+    decoded = set()
+    for cell in mod.get("cells", {}).values():
+        ports = []
+        if cell["type"] in ("$eq", "$ne", "$eqx", "$nex"):
+            ports = ["A", "B"]
+        elif cell["type"] in ("$mux", "$pmux", "$bmux", "$demux"):
+            ports = ["S"]
+        for p in ports:
+            for bit in cell["connections"].get(p, []):
+                if isinstance(bit, int):
+                    decoded.add(bit)
+
+    candidates = []
+    for name, net in mod.get("netnames", {}).items():
+        if name.startswith("$"):
+            continue
+        bits = tuple(net["bits"])
+        if bits not in reg_bits:
+            continue
+        if not (min_bits <= len(bits) <= max_bits):
+            continue
+        if not any(b in decoded for b in bits if isinstance(b, int)):
+            continue
+        candidates.append({"name": name, "width": len(bits),
+                           "values": 1 << len(bits)})
+    return sorted(candidates, key=lambda c: c["name"])
+
+
+_MODULE_RE_TMPL = r"\bmodule\s+{}\b"
+
+
+def inject_statements(files, top, statements, clk, decls=()):
+    """Return the file set with `decls` and a clocked block of `statements`
+    added inside `top`, just before its `endmodule`.
+
+    The properties AEP emits talk about a register inside the design, so they
+    have to live inside the module -- yosys has no verific `bind`.  Comment
+    regions are blanked before the boundary search so a commented-out
+    `endmodule` cannot be mistaken for the real one.
+    """
+    block = [""] + list(decls) + [f"    always @(posedge {clk}) begin"] \
+        + [f"        {s}" for s in statements] + ["    end", ""]
+    text_block = "\n".join(block)
+    out, injected = [], False
+    for name, content in files:
+        scan = _strip_comments(content)
+        m = re.search(_MODULE_RE_TMPL.format(re.escape(top)), scan)
+        if m and not injected:
+            end = re.search(r"\bendmodule\b", scan[m.end():])
+            if end is None:
+                raise ValueError(f"module '{top}' has no endmodule")
+            at = m.end() + end.start()
+            content = content[:at] + text_block + content[at:]
+            injected = True
+        out.append((name, content))
+    if not injected:
+        raise ValueError(f"could not find module '{top}' in the sources")
+    return out
+
+
+def app_aep(files, top, depth, engine, sby_exe, clk="clk", rst=None,
+            rst_active_low=False, max_bits=5, reset_cycles=2,
+            yosys_exe="yosys"):
+    """Auto-extract and prove structural properties -- no spec input.
+
+    For every candidate control-state register, every encoding is classified
+    REACHABLE (with a witness depth) or UNREACHABLE (a dead encoding, and a
+    signed coverage exclusion), and every reachable encoding is checked for
+    being a sink the design can never leave except through reset.
+    """
+    tmp = tempfile.mkdtemp(prefix="formalapps_aep_")
+    try:
+        regs = detect_state_registers(files, top, os.path.join(tmp, "det"),
+                                      yosys_exe, max_bits=max_bits)
+        rst_expr = None
+        if rst:
+            rst_expr = f"!{rst}" if rst_active_low else f"{rst}"
+
+        # Without a reset the initial state is unconstrained, so EVERY
+        # encoding is trivially reachable at depth 1 and nothing is ever a
+        # sink -- the analysis would be worthless and, worse, silently clean.
+        # A reset pulse is therefore assumed (not driven: the design keeps its
+        # own reset port) for the first cycles, after which reset is free
+        # again, which is the real operating condition.
+        decls, guard_stmts = [], []
+        if rst_expr:
+            decls = [
+                f"    reg [7:0] aep_init_cnt = 8'd0;",
+                f"    always @(posedge {clk})",
+                f"        if (aep_init_cnt < 8'd{reset_cycles})"
+                f" aep_init_cnt <= aep_init_cnt + 8'd1;",
+                f"    wire aep_active = (aep_init_cnt >= 8'd{reset_cycles});",
+            ]
+            guard_stmts = [
+                f"aep_assume_reset: assume (!(aep_init_cnt < "
+                f"8'd{reset_cycles}) || ({rst_expr}));",
+            ]
+
+        # the reset only lands on the first clock edge, so nothing before the
+        # pulse has flushed says anything about the design's real states
+        active = "aep_active && " if rst_expr else ""
+
+        # one pass: every encoding's reachability
+        cover_stmts, cover_of = list(guard_stmts), {}
+        for reg in regs:
+            for v in range(reg["values"]):
+                label = f"aep_{reg['name']}_reach_{v}"
+                cover_stmts.append(
+                    f"{label}: cover ({active} ({reg['name']} == "
+                    f"{reg['width']}'d{v}));")
+                cover_of[(reg["name"], v)] = label
+        if not regs:
+            return {"app": "aep", "top": top, "depth": depth,
+                    "engine": engine, "reset_gated": bool(rst_expr),
+                    "initial_state_constrained": bool(rst_expr),
+                    "num_state_registers": 0,
+                    "state_registers": [], "num_dead_encodings": 0,
+                    "num_deadlocks": 0, "findings": [], "states": []}
+        cov = app_cover(
+            inject_statements(files, top, cover_stmts, clk, decls),
+            top, depth, engine, sby_exe)
+        cov_status = {r["cover"]: r for r in cov["covers"]}
+
+        # Second pass: can the design leave each *reachable* encoding?
+        #
+        # "was in v last cycle" is registered and the check is an ordinary
+        # immediate assert, rather than an SVA |=>: a concurrent property
+        # loses its clocking event when the isolation pass replaces its
+        # siblings, and the whole point of this layer is that every property
+        # is proven in isolation.
+        stay_stmts, stay_decls, stay_of = list(guard_stmts), list(decls), {}
+        for reg in regs:
+            for v in range(reg["values"]):
+                c = cov_status.get(cover_of[(reg["name"], v)], {})
+                if c.get("status") != "REACHABLE":
+                    continue
+                label = f"aep_{reg['name']}_stay_{v}"
+                flag = f"aep_prev_{reg['name']}_{v}"
+                here = f"({reg['name']} == {reg['width']}'d{v})"
+                entered = f"{here} && {active}!({rst_expr})" if rst_expr \
+                    else here
+                stay_decls += [
+                    f"    reg {flag} = 1'b0;",
+                    f"    always @(posedge {clk}) {flag} <= {entered};",
+                ]
+                stay_stmts.append(f"{label}: assert (!{flag} || {here});")
+                stay_of[(reg["name"], v)] = label
+        stay_status = {}
+        if len(stay_stmts) > len(guard_stmts):
+            fpv = app_fpv(
+                inject_statements(files, top, stay_stmts, clk, stay_decls),
+                top, depth, engine, sby_exe)
+            stay_status = {r["property"]: r for r in fpv["matrix"]}
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    states, findings = [], []
+    for reg in regs:
+        for v in range(reg["values"]):
+            c = cov_status.get(cover_of[(reg["name"], v)], {})
+            reachable = c.get("status") == "REACHABLE"
+            entry = {
+                "register": reg["name"],
+                "encoding": v,
+                "reachable": reachable,
+                "witness_depth": c.get("witness_depth"),
+                "terminal": None,
+            }
+            if not reachable:
+                findings.append({
+                    "kind": "dead_encoding",
+                    "register": reg["name"], "encoding": v,
+                    "detail": "no reachable state assigns this encoding; it "
+                              "is dead logic and a signed coverage exclusion",
+                })
+            else:
+                s = stay_status.get(stay_of.get((reg["name"], v)), {})
+                # PROVEN "stays put" == the design can never leave it
+                entry["terminal"] = s.get("status") == "PROVEN"
+                if entry["terminal"]:
+                    findings.append({
+                        "kind": "deadlock",
+                        "register": reg["name"], "encoding": v,
+                        "detail": "reachable, and no input sequence leaves it"
+                                  + (" except through reset" if rst_expr
+                                     else ""),
+                    })
+            states.append(entry)
+
+    return {
+        "app": "aep",
+        "top": top,
+        "depth": depth,
+        "engine": engine,
+        "reset_gated": bool(rst_expr),
+        # without this the initial state is free and every encoding looks
+        # reachable -- the report says so rather than quietly reporting clean
+        "initial_state_constrained": bool(rst_expr),
+        "num_state_registers": len(regs),
+        "state_registers": [r["name"] for r in regs],
+        "num_dead_encodings": sum(1 for f in findings
+                                  if f["kind"] == "dead_encoding"),
+        "num_deadlocks": sum(1 for f in findings if f["kind"] == "deadlock"),
+        "findings": findings,
+        "states": states,
+    }
+
+
+# ---------------------------------------------------------------------------
 # statement reconstruction helpers
 # ---------------------------------------------------------------------------
 
@@ -1316,7 +1596,7 @@ def main():
                     "on top of the sby core engine.")
     ap.add_argument("mode",
                     choices=["fpv", "cover", "unr", "vacuity", "sec",
-                             "frv", "aip"])
+                             "frv", "aip", "aep"])
     ap.add_argument("files", nargs="*", help="Verilog/SV source files")
     ap.add_argument("--top", help="top module name")
     ap.add_argument("--depth", type=int, default=20,
@@ -1355,6 +1635,14 @@ def main():
                          "automatic interface detection")
     ap.add_argument("--max-wait", type=int, default=16,
                     help="aip: wait-state budget for response checks")
+    # aep
+    ap.add_argument("--rst", metavar="PORT",
+                    help="aep: reset input; deadlock then means 'cannot be "
+                         "left except through reset'")
+    ap.add_argument("--rst-active-low", action="store_true",
+                    help="aep: the reset port is active-low")
+    ap.add_argument("--max-state-bits", type=int, default=5,
+                    help="aep: widest state register to enumerate (default 5)")
     ap.add_argument("--reset-active-low", action="store_true",
                     help="sec: the reset port is active-low")
     ap.add_argument("--bounded", action="store_true",
@@ -1395,7 +1683,14 @@ def main():
         ap.error(f"{args.mode} requires source files")
     files, _ = _load_sources(args.files)
 
-    if args.mode == "aip":
+    if args.mode == "aep":
+        report = app_aep(files, args.top, args.depth, args.engine, args.sby,
+                         clk=args.clk, rst=args.rst,
+                         rst_active_low=args.rst_active_low,
+                         max_bits=args.max_state_bits,
+                         reset_cycles=args.frv_reset_cycles,
+                         yosys_exe=args.yosys)
+    elif args.mode == "aip":
         if not (args.protocol and args.role):
             ap.error("aip requires --protocol and --role")
         overrides = None
@@ -1436,6 +1731,8 @@ def main():
         return 0 if report["all_proved"] else 1
     if args.mode == "aip":
         return 0 if report["compliant"] else 1
+    if args.mode == "aep":
+        return 1 if report["findings"] else 0
     if args.mode == "vacuity":
         return 1 if report["num_vacuous"] else 0
     return 0

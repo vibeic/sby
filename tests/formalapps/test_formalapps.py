@@ -400,6 +400,84 @@ def test_aip():
           resolved["valid"] == "in_valid", resolved)
 
 
+# ---------------------------------------------------------------------------
+# V18 -- Auto-extracted structural properties (AEP)
+# ---------------------------------------------------------------------------
+def run_aep(design, extra=()):
+    cmd = [sys.executable, TOOL, "aep", design, "--top", "ctrl",
+           "--depth", str(DEPTH)] + list(extra)
+    proc = subprocess.run(cmd, cwd=HERE, capture_output=True, text=True)
+    try:
+        return json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        print(f"  ! aep did not emit JSON for {design}:")
+        print(proc.stdout[-2000:])
+        print(proc.stderr[-2000:])
+        raise
+
+
+def states_by_encoding(report):
+    return {s["encoding"]: s for s in report["states"]}
+
+
+def test_aep():
+    print("[V18] Auto-extracted structural properties (AEP)")
+    rst = ["--rst", "rst"]
+    good = run_aep("aep_fsm_good.sv", rst)
+    lock = run_aep("aep_fsm_deadlock.sv", rst)
+    dead = run_aep("aep_fsm_dead_state.sv", rst)
+    unconstrained = run_aep("aep_fsm_good.sv")
+    g = states_by_encoding(good)
+    l = states_by_encoding(lock)
+    d = states_by_encoding(dead)
+
+    # the control state is found with NO spec input and NO assertions in the
+    # RTL -- yosys' own fsm_detect declines this register
+    check("aep.detect.finds_state_register",
+          good["state_registers"] == ["state"], good["state_registers"])
+
+    # the healthy FSM: four live states, walked in order, and nothing stuck
+    check("aep.good.no_deadlocks", good["num_deadlocks"] == 0, good)
+    check("aep.good.witness_depths_walk_the_fsm",
+          [g[v]["witness_depth"] for v in range(4)] == [3, 4, 5, 6],
+          [g[v]["witness_depth"] for v in range(4)])
+    # the four unused encodings of the 3-bit register are dead logic --
+    # signed coverage exclusions, found without being told the encoding
+    check("aep.good.four_dead_encodings",
+          good["num_dead_encodings"] == 4 and
+          all(not g[v]["reachable"] for v in (4, 5, 6, 7)), good)
+
+    # DEADLOCK: the same encoding is reachable in both designs, but in the
+    # broken one no input sequence leaves it
+    check("aep.deadlock.detected", lock["num_deadlocks"] == 1, lock)
+    check("aep.flip.state3_nonterminal_to_terminal",
+          g[3]["terminal"] is False and l[3]["terminal"] is True)
+    check("aep.deadlock.same_state_still_reachable",
+          l[3]["reachable"] is True and l[3]["witness_depth"] == 6, l[3])
+
+    # DEAD STATE: an impossible entry condition makes the state unreachable
+    check("aep.flip.state3_reachable_to_dead",
+          g[3]["reachable"] is True and d[3]["reachable"] is False)
+    check("aep.dead_state.five_dead_encodings",
+          dead["num_dead_encodings"] == 5, dead)
+    # ... and the tool derives the CONSEQUENCE on its own: with FIN
+    # unreachable, WAITD can never be left either.  Nothing in the detector
+    # knows that; only the engine can find it.
+    check("aep.dead_state.cascading_deadlock_found",
+          d[2]["terminal"] is True and g[2]["terminal"] is False, d[2])
+
+    # HONESTY: without a reset the initial state is free, so every encoding is
+    # trivially reachable at depth 1 -- the report says the analysis was
+    # unconstrained instead of quietly reporting a clean design
+    check("aep.unconstrained.disclosed",
+          unconstrained["initial_state_constrained"] is False and
+          good["initial_state_constrained"] is True, unconstrained)
+    check("aep.unconstrained.everything_looks_reachable",
+          unconstrained["num_dead_encodings"] == 0 and
+          all(s["witness_depth"] == 1 for s in unconstrained["states"]),
+          unconstrained["num_dead_encodings"])
+
+
 def main():
     test_fpv()
     test_unr()
@@ -407,6 +485,7 @@ def main():
     test_sec()
     test_frv()
     test_aip()
+    test_aep()
     print()
     print(f"formalapps gates: {len(_passes)} passed, {len(_fails)} failed")
     if _fails:

@@ -27,7 +27,41 @@ driver cannot fabricate either.
 | `vacuity` | Vacuity / dead-antecedent: for each `A \|-> B` prove whether the antecedent `A` is reachable at all; an unreachable antecedent means the property passes only vacuously | JasperGold vacuity · VC Formal |
 | `sec`     | Sequential equivalence: prove two designs equivalent over their whole interface — different state encoding, pre-vs-post ECO, retiming, clock gating, and (with `--latency`) different pipeline depth | JasperGold SEC · VC Formal SEQ · Questa SLEC · OneSpin EC |
 | `frv`     | Formal register verification: prove a register map's RW/RO/W1C/W1S/RC field semantics, reset values and address decode against the DUT's own bus | VC Formal FRV · JasperGold CSR |
+| `aep`     | Auto-extracted structural properties: find the control state with no spec input, then classify every encoding reachable / dead and every reachable one as a sink or not | VC Formal AEP · JasperGold Superlint/AutoProve |
 | `aip`     | Assertion IP: a reusable protocol property library bound to the DUT by interface detection, with the other side's obligations assumed and the DUT's asserted | VC Formal AIP · JasperGold AIP · Questa QVIP |
+
+### `aep` — auto-extracted structural properties
+
+Properties that are always worth proving and need **no spec input at all**.
+The tool walks the elaborated design, finds candidate control-state registers
+— a named net that is the Q of a flip-flop *and* is decoded (compared for
+equality, or used as a mux/case selector) — and asks the engine two questions
+about every encoding:
+
+| question                        | a "yes" means                                            |
+|---------------------------------|----------------------------------------------------------|
+| is this encoding reachable?     | no → dead logic, and a signed coverage exclusion (`unr`)  |
+| can the design ever leave it?   | no → a sink the design cannot escape except through reset |
+
+```
+formalapps aep dut.v --top DUT [--clk clk] --rst rst [--rst-active-low] \
+                     [--max-state-bits 5]
+```
+
+`--rst` matters: without a reset the initial state is unconstrained, so every
+encoding is trivially reachable at depth 1 and nothing is ever a sink.  Rather
+than reporting that as a clean design, the report carries
+`initial_state_constrained: false`.  With `--rst`, a reset pulse is *assumed*
+(the design keeps its own reset port) for the first cycles and reset is free
+again afterwards, which is the real operating condition.
+
+yosys' own `fsm_detect` is **not** usable for this: it answers "would recoding
+this register pay off", not "is this the control state", and declines
+registers that carry an initialization value — which is most reset-less formal
+RTL.  The candidate detector here is structural and independent of it.
+
+The detector only decides *what* to ask about; every finding is the engine's,
+so a false candidate costs a few proofs and never a false finding.
 
 ### `aip` — assertion IP for standard interfaces
 
@@ -140,12 +174,14 @@ formalapps vacuity design.sv ...  --top TOP  [--json report.json]
 formalapps frv     csr.sv        --top TOP  --regmap regmap.json
 formalapps sec  --gold ref.v --gate impl.v --gold-top REF --gate-top IMPL
 formalapps aip     dut.v         --top TOP  --protocol apb --role completer
+formalapps aep     dut.v         --top TOP  --rst rst
 ```
 
 Exit status is CI-friendly: `fpv` and `frv` return non-zero if any property or
 contract is not proved; `vacuity` returns non-zero if any property is vacuous;
 `sec` returns non-zero unless the designs are equivalent; `aip` returns
-non-zero unless the DUT is compliant *and* the checks are non-vacuous.
+non-zero unless the DUT is compliant *and* the checks are non-vacuous; `aep`
+returns non-zero if it found anything.
 
 ## Gate
 
