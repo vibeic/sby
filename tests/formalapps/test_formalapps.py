@@ -27,6 +27,15 @@ _fails = []
 _passes = []
 
 
+def load_tool_module():
+    """Import formalapps.py in-process, for the checks that need no engine."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("formalapps", TOOL)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def run(mode, files, top):
     cmd = [sys.executable, TOOL, mode] + files + ["--top", top,
                                                   "--depth", str(DEPTH)]
@@ -284,12 +293,120 @@ def test_frv():
           buggy["num_violated"] == 5 and fixed["num_violated"] == 0)
 
 
+# ---------------------------------------------------------------------------
+# V19 -- Assertion IP for standard interfaces (AIP)
+# ---------------------------------------------------------------------------
+def run_aip(design, top, protocol, role, depth=40):
+    cmd = [sys.executable, TOOL, "aip", design, "--top", top,
+           "--protocol", protocol, "--role", role, "--depth", str(depth)]
+    proc = subprocess.run(cmd, cwd=HERE, capture_output=True, text=True)
+    try:
+        return json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        print(f"  ! aip did not emit JSON for {design}:")
+        print(proc.stdout[-2000:])
+        print(proc.stderr[-2000:])
+        raise
+
+
+def checks_by_name(report):
+    return {c["check"]: c for c in report["checks"]}
+
+
+def covers_by_name(report):
+    return {c["cover"]: c for c in report["covers"]}
+
+
+def test_aip():
+    print("[V19] Assertion IP for standard interfaces")
+    sgood = run_aip("aip_stream_good.sv", "stream_src", "valid_ready",
+                    "producer")
+    sbad = run_aip("aip_stream_bad.sv", "stream_src", "valid_ready",
+                   "producer")
+    spre = run_aip("aip_stream_prefixed.sv", "stream_src", "valid_ready",
+                   "producer")
+    agood = run_aip("aip_apb_good.sv", "apb_slave", "apb", "completer")
+    abad = run_aip("aip_apb_bad.sv", "apb_slave", "apb", "completer")
+    adead = run_aip("aip_apb_deadlock.sv", "apb_slave", "apb", "completer")
+
+    # valid/ready: the compliant producer proves both obligations
+    check("aip.stream.good.compliant", sgood["compliant"] is True, sgood)
+    # ... and the two classic violations are each caught, separately
+    sb = checks_by_name(sbad)
+    check("aip.stream.bad.valid_withdrawn",
+          sb["a_valid_sticky"]["status"] == "FALSIFIED",
+          sb["a_valid_sticky"])
+    check("aip.stream.bad.payload_moved_while_stalled",
+          sb["a_data_stable_while_stalled"]["status"] == "FALSIFIED",
+          sb["a_data_stable_while_stalled"])
+    check("aip.stream.bad.has_cex_depths",
+          all(isinstance(sb[k]["cex_depth"], int) for k in sbad["violated"]))
+
+    # interface DETECTION: the same IP binds AXI-Stream-decorated names with
+    # no map, and proves the same two properties
+    check("aip.detect.axis_names",
+          spre["signal_map"] == {"valid": "m_axis_tvalid",
+                                 "ready": "m_axis_tready",
+                                 "data": "m_axis_tdata"}, spre["signal_map"])
+    check("aip.detect.same_verdict", spre["compliant"] is True, spre)
+
+    # APB: the compliant completer proves both checks under the four
+    # requester assumptions, and the transfer scenario stays reachable
+    check("aip.apb.good.compliant", agood["compliant"] is True, agood)
+    check("aip.apb.good.assumptions_present",
+          agood["num_assumptions"] == 4, agood)
+    check("aip.apb.good.not_vacuous", agood["vacuous"] is False, agood)
+
+    ab = checks_by_name(abad)
+    check("aip.apb.bad.pslverr_outside_transfer",
+          ab["a_pslverr_only_at_transfer_end"]["status"] == "FALSIFIED",
+          ab["a_pslverr_only_at_transfer_end"])
+    check("aip.apb.bad.stalls_past_budget",
+          ab["a_ready_within_max_wait"]["status"] == "FALSIFIED",
+          ab["a_ready_within_max_wait"])
+    # the wait-budget cex depth is a reproducible count, not a verdict: the
+    # completer must be seen stalling for more than the 16-cycle budget
+    check("aip.apb.bad.budget_cex_depth_exceeds_budget",
+          ab["a_ready_within_max_wait"]["cex_depth"] > 16,
+          ab["a_ready_within_max_wait"])
+
+    # VACUITY GUARD: a completer that never completes a transfer satisfies the
+    # transfer-end check trivially -- the cover set catches it and the run is
+    # reported vacuous instead of clean
+    ad = checks_by_name(adead)
+    check("aip.apb.deadlock.pslverr_check_passes_trivially",
+          ad["a_pslverr_only_at_transfer_end"]["status"] == "PROVEN", ad)
+    check("aip.apb.deadlock.flagged_vacuous",
+          adead["vacuous"] is True and
+          adead["unreachable_covers"] == ["c_transfer_completes"], adead)
+    check("aip.apb.deadlock.not_compliant",
+          adead["compliant"] is False, adead)
+
+    # ambiguity is an error, never a guess (pure-Python, no engine needed)
+    fa = load_tool_module()
+    ports = {"clk": ("input", 1), "valid": ("input", 1),
+             "in_valid": ("input", 1), "ready": ("output", 1),
+             "data": ("input", 8)}
+    try:
+        fa.detect_signals(ports, "valid_ready")
+        ambiguous_rejected = False
+    except ValueError as exc:
+        ambiguous_rejected = "ambiguous" in str(exc)
+    check("aip.detect.ambiguity_is_an_error", ambiguous_rejected)
+    # ... and an explicit map resolves it
+    resolved = fa.detect_signals(ports, "valid_ready",
+                                 {"valid": "in_valid"})
+    check("aip.detect.map_overrides_detection",
+          resolved["valid"] == "in_valid", resolved)
+
+
 def main():
     test_fpv()
     test_unr()
     test_vacuity()
     test_sec()
     test_frv()
+    test_aip()
     print()
     print(f"formalapps gates: {len(_passes)} passed, {len(_fails)} failed")
     if _fails:

@@ -27,6 +27,40 @@ driver cannot fabricate either.
 | `vacuity` | Vacuity / dead-antecedent: for each `A \|-> B` prove whether the antecedent `A` is reachable at all; an unreachable antecedent means the property passes only vacuously | JasperGold vacuity · VC Formal |
 | `sec`     | Sequential equivalence: prove two designs equivalent over their whole interface — different state encoding, pre-vs-post ECO, retiming, clock gating, and (with `--latency`) different pipeline depth | JasperGold SEC · VC Formal SEQ · Questa SLEC · OneSpin EC |
 | `frv`     | Formal register verification: prove a register map's RW/RO/W1C/W1S/RC field semantics, reset values and address decode against the DUT's own bus | VC Formal FRV · JasperGold CSR |
+| `aip`     | Assertion IP: a reusable protocol property library bound to the DUT by interface detection, with the other side's obligations assumed and the DUT's asserted | VC Formal AIP · JasperGold AIP · Questa QVIP |
+
+### `aip` — assertion IP for standard interfaces
+
+A protocol has two sides, and checking one side is only meaningful if the other
+side is **constrained** — otherwise the free environment violates the protocol
+first and every check fails spuriously.  So each role in the library carries
+three property sets:
+
+| set      | meaning                                                    |
+|----------|------------------------------------------------------------|
+| `assume` | what the *other* side must do — the environment constraint |
+| `assert` | what the DUT must do — the actual check                    |
+| `cover`  | a scenario that must stay REACHABLE under those assumptions |
+
+The cover set is what keeps the assume set honest: an over-constrained
+environment makes every assert pass vacuously, and shows up immediately as an
+unreachable cover point (`vacuous: true`, and the run is not compliant).
+
+```
+formalapps aip dut.v --top DUT --protocol apb --role completer \
+                     [--clk clk] [--max-wait 16] [--map map.json]
+```
+
+Signals bind by case-insensitive suffix, so decorated names (`s_apb_psel`,
+`m_axis_tvalid`, `PSEL_i`) bind with no map at all.  An **ambiguous** match is
+an error rather than a guess; `--map {"valid": "in_valid"}` resolves it.
+
+| protocol       | role        | checks                                                                  |
+|----------------|-------------|-------------------------------------------------------------------------|
+| `apb`          | `completer` | PSLVERR only in the last cycle of a transfer; response within the wait-state budget — under four assumed requester obligations (PENABLE implies PSEL, setup→access, control stable until PREADY, PENABLE drops after PREADY) |
+| `valid_ready`  | `producer`  | valid never withdrawn before the handshake; payload stable while stalled — a sink has no obligations, so this role assumes nothing |
+
+Adding a protocol is a data-only change to `PROTOCOLS`.
 
 ### `sec` — sequential equivalence
 
@@ -105,11 +139,13 @@ formalapps unr     design.sv ...  --top TOP
 formalapps vacuity design.sv ...  --top TOP  [--json report.json]
 formalapps frv     csr.sv        --top TOP  --regmap regmap.json
 formalapps sec  --gold ref.v --gate impl.v --gold-top REF --gate-top IMPL
+formalapps aip     dut.v         --top TOP  --protocol apb --role completer
 ```
 
 Exit status is CI-friendly: `fpv` and `frv` return non-zero if any property or
 contract is not proved; `vacuity` returns non-zero if any property is vacuous;
-`sec` returns non-zero unless the designs are equivalent.
+`sec` returns non-zero unless the designs are equivalent; `aip` returns
+non-zero unless the DUT is compliant *and* the checks are non-vacuous.
 
 ## Gate
 
