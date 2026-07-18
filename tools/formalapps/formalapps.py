@@ -42,8 +42,24 @@
 #            vacuously -- false confidence.  (commercial: JasperGold vacuity /
 #            VC Formal.)
 #
-# All four apps reduce to one honest engine primitive that works with the
-# owned abc PDR/BMC engine (no external SMT solver required):
+#   sec      Sequential equivalence: prove two designs equivalent over their
+#            whole interface -- different state encoding, pre-vs-post ECO,
+#            retiming, clock gating, and with --latency a different pipeline
+#            depth.  (commercial: JasperGold SEC / VC Formal SEQ / Questa
+#            SLEC / OneSpin EC.)
+#
+#   frv      Formal register verification: prove a register map's RW/RO/W1C/
+#            W1S/RC field semantics, reset values and address decode against
+#            the DUT's own bus.  (commercial: VC Formal FRV / JasperGold CSR.)
+#
+#   aip      Assertion IP: a reusable protocol property library bound to the
+#            DUT by interface detection, with the other side's obligations
+#            assumed, the DUT's asserted, and cover points that keep the
+#            assumptions from silently making the checks vacuous.
+#            (commercial: VC Formal AIP / JasperGold AIP / Questa QVIP.)
+#
+# The property-level apps reduce to one honest engine primitive that works with
+# the owned abc PDR/BMC engine (no external SMT solver required):
 #
 #     reach(cond)  ==  falsify  assert(!cond)
 #         cex @ frame N  =>  cond REACHABLE at depth N  (witness)
