@@ -67,8 +67,12 @@ def list_mutations(dut_sources, dut_module, n, seed=0):
 
 def _killed(dut_sources, tb_sources, top, dut_module, mutation_cmd):
     """True if the assertion suite catches this mutation (assert violated)."""
+    # async2sync + chformal -lower: yosys >= 0.4x emits $check cells, which the
+    # `sat` engine has no model for, and lowering an edge-triggered $check
+    # requires the async2sync first.
     script = ("%s; hierarchy -top %s; proc; opt_clean; %s; "
-              "flatten; opt; sat -prove-asserts -set-assumes"
+              "flatten; opt; async2sync; chformal -lower; "
+              "sat -prove-asserts -set-assumes"
               % (_reads(dut_sources + tb_sources, formal_last=set(tb_sources)),
                  top, mutation_cmd))
     rc, out = _yosys(script)

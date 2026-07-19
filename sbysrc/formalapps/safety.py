@@ -77,7 +77,11 @@ def prove(sources, data_w, code_w, weight, enc="enc", chk="chk",
         with open(hpath, "w") as f:
             f.write(harness)
         reads = "; ".join("read_verilog -formal %s" % s for s in list(sources) + [hpath])
-        script = ("%s; prep -top fault_top -flatten; "
+        # yosys >= 0.4x represents formal constraints as $check cells, which the
+        # `sat` engine has no model for.  async2sync first because chformal
+        # refuses to lower an edge-triggered $check; both are what sby's own
+        # core flow does before handing a design to an engine.
+        script = ("%s; prep -top fault_top -flatten; async2sync; chformal -lower; "
                   "sat -prove-asserts -set-assumes -show fault" % reads)
         proc = subprocess.run([yosys, "-p", script],
                               capture_output=True, text=True)
