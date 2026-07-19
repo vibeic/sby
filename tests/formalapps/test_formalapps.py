@@ -28,12 +28,24 @@ _passes = []
 
 
 def load_tool_module():
-    """Import formalapps.py in-process, for the checks that need no engine."""
-    import importlib.util
-    spec = importlib.util.spec_from_file_location("formalapps", TOOL)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+    """Import the app modules in-process, for the checks that need no engine.
+
+    The apps live in the `formalapps` package next to sby's own importable
+    modules; TOOL is only a thin CLI shim onto it.  Returns a namespace that
+    exposes every app's symbols flat, the way the single-file tool used to."""
+    import importlib
+    import types
+    sbysrc = os.path.normpath(os.path.join(HERE, "..", "..", "sbysrc"))
+    if sbysrc not in sys.path:
+        sys.path.insert(0, sbysrc)
+    flat = types.SimpleNamespace()
+    for name in ("props", "hdl", "runner", "fpv", "cover", "vacuity",
+                 "sec", "frv", "aip", "aep", "conn", "cli"):
+        mod = importlib.import_module("formalapps." + name)
+        for attr in vars(mod):
+            if not attr.startswith("__"):
+                setattr(flat, attr, getattr(mod, attr))
+    return flat
 
 
 def run(mode, files, top):

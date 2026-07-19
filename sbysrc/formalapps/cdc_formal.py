@@ -43,6 +43,7 @@ import subprocess
 import sys
 import tempfile
 
+from .hdl import _decl
 from .netlist import _find_yosys, load_netlist
 
 _MODEL_RE = re.compile(r"SAT proof finished - (no model found|model found)")
@@ -56,10 +57,6 @@ def dut_ports(sources, top):
     for name, pdef in nl.ports.items():
         out.append((name, pdef["direction"], len(pdef["bits"])))
     return sorted(out)
-
-
-def _decl(width, name):
-    return "[%d:0] %s" % (width - 1, name) if width > 1 else name
 
 
 def gen_harness(top, ports, clk, taps, decls, guard, expr,
