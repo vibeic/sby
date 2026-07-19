@@ -1,0 +1,39 @@
+{
+  "interface": {
+    "clk": "clk",
+    "rst": "rst",
+    "rst_active_low": false,
+    "addr": "addr",
+    "wdata": "wdata",
+    "rdata": "rdata",
+    "write": "wr",
+    "read": "rd"
+  },
+  "registers": [
+    {
+      "name": "ctrl",
+      "address": 0,
+      "fields": [
+        {"name": "en",   "lsb": 0, "width": 1, "access": "RW", "reset": 0},
+        {"name": "mode", "lsb": 1, "width": 2, "access": "RO", "reset": 2}
+      ]
+    },
+    {
+      "name": "stat",
+      "address": 1,
+      "fields": [
+        {"name": "err", "lsb": 0, "width": 1, "access": "W1C", "reset": 0,
+         "hw_set": "hw_err"},
+        {"name": "ovf", "lsb": 1, "width": 1, "access": "RC", "reset": 0,
+         "hw_set": "hw_ovf"}
+      ]
+    },
+    {
+      "name": "cfg",
+      "address": 2,
+      "fields": [
+        {"name": "thr", "lsb": 0, "width": 8, "access": "RW", "reset": 32}
+      ]
+    }
+  ]
+}

@@ -4,8 +4,8 @@
 tools ship (JasperGold / VC Formal / Questa Formal) on top of the sby core
 engine, wiring capabilities that stock sby only exposes as raw engine modes.
 
-All four apps reduce to a single honest engine primitive that needs **no
-external SMT solver** — it runs on the owned `abc` PDR/BMC engine:
+The property-level apps reduce to a single honest engine primitive that needs
+**no external SMT solver** — it runs on the owned `abc` PDR/BMC engine:
 
 ```
 reach(cond)  ==  falsify  assert(!cond)
@@ -25,6 +25,153 @@ driver cannot fabricate either.
 | `cover`   | Formal cover / reachability: each `cover` point reachable (with witness depth) or provably unreachable | JasperGold cover · VC Formal FTA |
 | `unr`     | Formal-coverage / unreachability (FCA/UNR): report each provably-unreachable bin as a **signed coverage exclusion** | VC Formal FCA · JasperGold UNR · Questa CoverCheck |
 | `vacuity` | Vacuity / dead-antecedent: for each `A \|-> B` prove whether the antecedent `A` is reachable at all; an unreachable antecedent means the property passes only vacuously | JasperGold vacuity · VC Formal |
+| `sec`     | Sequential equivalence: prove two designs equivalent over their whole interface — different state encoding, pre-vs-post ECO, retiming, clock gating, and (with `--latency`) different pipeline depth | JasperGold SEC · VC Formal SEQ · Questa SLEC · OneSpin EC |
+| `frv`     | Formal register verification: prove a register map's RW/RO/W1C/W1S/RC field semantics, reset values and address decode against the DUT's own bus | VC Formal FRV · JasperGold CSR |
+| `aep`     | Auto-extracted structural properties: find the control state with no spec input, then classify every encoding reachable / dead and every reachable one as a sink or not | VC Formal AEP · JasperGold Superlint/AutoProve |
+| `conn`    | Formal connectivity: prove a connectivity map's pin-to-pin routes, each under its own condition and latency | VC Formal CC · JasperGold Connectivity |
+| `aip`     | Assertion IP: a reusable protocol property library bound to the DUT by interface detection, with the other side's obligations assumed and the DUT's asserted | VC Formal AIP · JasperGold AIP · Questa QVIP |
+
+### `conn` — formal connectivity checking
+
+At SoC scale most "wiring" is not a wire: a pin reaches a core through muxes,
+retiming registers and mode logic, and *"is pad 3 actually connected to the
+core input in test mode"* stops being answerable by reading the netlist.  A
+connectivity map states the intent and each entry becomes one labeled,
+independently-provable obligation.
+
+```
+formalapps conn soc.v --top soc_top --conn conn_map.json
+```
+
+```json
+{"clk": "clk", "connections": [
+  {"name":"mode1_pad1","dst":"core_a","src":"pad_in[1]","when":"sel == 2'd1"},
+  {"name":"retimed","dst":"scan_q","src":"scan_d","latency":1}
+]}
+```
+
+`when` scopes the obligation to a mode, so the same destination can carry a
+different route per mode and a mis-route is localised to the *condition*.
+`latency N` registers the source N times and compares against the delayed copy,
+masked until the delay chain has flushed — comparing an unflushed pipeline
+would be a false counterexample, not a broken route.
+
+### `aep` — auto-extracted structural properties
+
+Properties that are always worth proving and need **no spec input at all**.
+The tool walks the elaborated design, finds candidate control-state registers
+— a named net that is the Q of a flip-flop *and* is decoded (compared for
+equality, or used as a mux/case selector) — and asks the engine two questions
+about every encoding:
+
+| question                        | a "yes" means                                            |
+|---------------------------------|----------------------------------------------------------|
+| is this encoding reachable?     | no → dead logic, and a signed coverage exclusion (`unr`)  |
+| can the design ever leave it?   | no → a sink the design cannot escape except through reset |
+
+```
+formalapps aep dut.v --top DUT [--clk clk] --rst rst [--rst-active-low] \
+                     [--max-state-bits 5]
+```
+
+`--rst` matters: without a reset the initial state is unconstrained, so every
+encoding is trivially reachable at depth 1 and nothing is ever a sink.  Rather
+than reporting that as a clean design, the report carries
+`initial_state_constrained: false`.  With `--rst`, a reset pulse is *assumed*
+(the design keeps its own reset port) for the first cycles and reset is free
+again afterwards, which is the real operating condition.
+
+yosys' own `fsm_detect` is **not** usable for this: it answers "would recoding
+this register pay off", not "is this the control state", and declines
+registers that carry an initialization value — which is most reset-less formal
+RTL.  The candidate detector here is structural and independent of it.
+
+The detector only decides *what* to ask about; every finding is the engine's,
+so a false candidate costs a few proofs and never a false finding.
+
+### `aip` — assertion IP for standard interfaces
+
+A protocol has two sides, and checking one side is only meaningful if the other
+side is **constrained** — otherwise the free environment violates the protocol
+first and every check fails spuriously.  So each role in the library carries
+three property sets:
+
+| set      | meaning                                                    |
+|----------|------------------------------------------------------------|
+| `assume` | what the *other* side must do — the environment constraint |
+| `assert` | what the DUT must do — the actual check                    |
+| `cover`  | a scenario that must stay REACHABLE under those assumptions |
+
+The cover set is what keeps the assume set honest: an over-constrained
+environment makes every assert pass vacuously, and shows up immediately as an
+unreachable cover point (`vacuous: true`, and the run is not compliant).
+
+```
+formalapps aip dut.v --top DUT --protocol apb --role completer \
+                     [--clk clk] [--max-wait 16] [--map map.json]
+```
+
+Signals bind by case-insensitive suffix, so decorated names (`s_apb_psel`,
+`m_axis_tvalid`, `PSEL_i`) bind with no map at all.  An **ambiguous** match is
+an error rather than a guess; `--map {"valid": "in_valid"}` resolves it.
+
+| protocol       | role        | checks                                                                  |
+|----------------|-------------|-------------------------------------------------------------------------|
+| `apb`          | `completer` | PSLVERR only in the last cycle of a transfer; response within the wait-state budget — under four assumed requester obligations (PENABLE implies PSEL, setup→access, control stable until PREADY, PENABLE drops after PREADY) |
+| `valid_ready`  | `producer`  | valid never withdrawn before the handshake; payload stable while stalled — a sink has no obligations, so this role assumes nothing |
+
+Adding a protocol is a data-only change to `PROTOCOLS`.
+
+### `sec` — sequential equivalence
+
+The two designs are read separately and their tops renamed, so gold and gate
+may share a module name (the pre/post-ECO case).  They are then driven from one
+set of free inputs, and each output pair is asserted equal at every reachable
+cycle.  The interface comes from yosys' own elaboration, and every port that
+cannot be paired by name + direction + width is listed in `unmatched_ports`
+with `interface_complete: false` — a run that compared only part of the
+interface can never read as a clean proof.
+
+```
+formalapps sec --gold ref.v --gate impl.v --gold-top REF --gate-top IMPL \
+               [--latency N] [--reset rst --reset-cycles 2] [--bounded]
+```
+
+`--latency N` requires `gate(t) == gold(t-N)`, with the comparison masked until
+the alignment pipeline and the reset pulse have flushed — this is how a design
+that gained a pipeline stage is compared.  `--bounded` runs bmc instead of pdr
+and reports `BOUNDED_EQUIVALENT`, never `EQUIVALENT`, so the weaker claim
+cannot be misread as a proof.
+
+### `frv` — formal register verification
+
+The register map is the contract; the checker is a shadow model of it, and
+every assertion compares the DUT's **bus-observable** read data against that
+shadow — nothing is asserted about the model alone.  Two independently-provable
+contracts are emitted per field: `reset` (the field reads back its reset value
+on the first cycle after reset) and `value` (every read returns what the access
+type says it should, which also proves address decode, since the shadow only
+responds to that field's address).
+
+```
+formalapps frv csr.v --top csr --regmap regmap.json [--frv-reset-cycles 2]
+```
+
+```json
+{
+  "interface": {"clk":"clk","rst":"rst","addr":"addr","wdata":"wdata",
+                "rdata":"rdata","write":"wr","read":"rd"},
+  "registers": [
+    {"name":"stat","address":1,"fields":[
+      {"name":"err","lsb":0,"width":1,"access":"W1C","reset":0,
+       "hw_set":"hw_err"}]}
+  ]
+}
+```
+
+Access types are `RW`, `RO`, `W1C`, `W1S`, `RC`.  A field hardware can also
+drive declares `hw_set`, an expression over the DUT's inputs; update precedence
+in the contract is **reset > hw_set > software effect**.
 
 ## Input contract
 
@@ -50,10 +197,19 @@ formalapps fpv     design.sv ...  --top TOP [--depth N] [--engine "abc pdr"]
 formalapps cover   design.sv ...  --top TOP
 formalapps unr     design.sv ...  --top TOP
 formalapps vacuity design.sv ...  --top TOP  [--json report.json]
+formalapps frv     csr.sv        --top TOP  --regmap regmap.json
+formalapps sec  --gold ref.v --gate impl.v --gold-top REF --gate-top IMPL
+formalapps aip     dut.v         --top TOP  --protocol apb --role completer
+formalapps aep     dut.v         --top TOP  --rst rst
+formalapps conn    soc.v         --top TOP  --conn conn_map.json
 ```
 
-Exit status is CI-friendly: `fpv` returns non-zero if any property is not
-proved; `vacuity` returns non-zero if any property is vacuous.
+Exit status is CI-friendly: `fpv` and `frv` return non-zero if any property or
+contract is not proved; `vacuity` returns non-zero if any property is vacuous;
+`sec` returns non-zero unless the designs are equivalent; `aip` returns
+non-zero unless the DUT is compliant *and* the checks are non-vacuous; `aep`
+returns non-zero if it found anything; `conn` returns non-zero unless every
+route in the map is proven.
 
 ## Gate
 

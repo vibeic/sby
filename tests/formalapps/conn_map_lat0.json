@@ -1,0 +1,6 @@
+{
+  "clk": "clk",
+  "connections": [
+    {"name": "retimed_scan_wrong_latency", "dst": "scan_q", "src": "scan_d"}
+  ]
+}

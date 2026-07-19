@@ -1,0 +1,12 @@
+{
+  "clk": "clk",
+  "connections": [
+    {"name": "mode0_pad0", "dst": "core_a", "src": "pad_in[0]",
+     "when": "sel == 2'd0"},
+    {"name": "mode1_pad1", "dst": "core_a", "src": "pad_in[1]",
+     "when": "sel == 2'd1"},
+    {"name": "direct_pad2", "dst": "core_b", "src": "pad_in[2]"},
+    {"name": "tieoff", "dst": "tie_lo", "src": "1'b0"},
+    {"name": "retimed_scan", "dst": "scan_q", "src": "scan_d", "latency": 1}
+  ]
+}
