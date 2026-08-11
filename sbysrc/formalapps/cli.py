@@ -7,6 +7,7 @@
 
 import argparse
 import json
+import sys
 
 from .aep import app_aep
 from .aip import PROTOCOLS, app_aip
