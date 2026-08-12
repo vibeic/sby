@@ -82,4 +82,9 @@
 # walk, and the property apps and cdc_formal share hdl.py's `_decl`.
 #
 # The CLI entry point is cli.py (`tools/formalapps/formalapps.py` is a thin
-# shim onto it); each structural module also keeps its own `main()`.
+# shim onto it).  Every app above is reachable through that ONE front door as
+# `formalapps <mode> ...`; the structural modules additionally keep their own
+# `main()` / `python3 -m formalapps.<app>` entry point, and cli.py dispatches
+# to exactly that main() rather than re-declaring their options, so an app has
+# a single definition of its command line no matter which door it is entered
+# through.

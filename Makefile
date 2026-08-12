@@ -37,20 +37,43 @@ help:
 	@echo "    cleanup"
 	@echo ""
 
+# The sys.path line every installed entry point gets: find the installed
+# python3 modules relative to the executable's own location, so neither
+# PYTHONPATH nor the cwd matters.
+SYS_PATH_SED = sys.path += [os.path.dirname(__file__) + p for p in ["/share/python3", "/../share/yosys/python3"]]
+
+# The formalapps package lives in sbysrc/ specifically so that it installs
+# ALONGSIDE sby's own importable modules (see sbysrc/formalapps/__init__.py).
+# The sby_*.py glob below cannot reach a directory called formalapps, so the
+# package needs its own copy line -- without it `import formalapps` only ever
+# works with the source tree as the cwd, and no formalapps executable exists.
+# The copy is an explicit *.py glob rather than `cp -a` of the directory so a
+# stale __pycache__ can never be carried into the install.
+#
+# The executable is generated from sbysrc/formalapps/__main__.py by the same
+# ##yosys-sys-path## substitution that produces `sby` from sbysrc/sby.py, so it
+# locates the installed package relative to itself.
 install:
 	mkdir -p $(DESTDIR)$(PREFIX)/bin
 	mkdir -p $(DESTDIR)$(PREFIX)/share/yosys/python3
+	mkdir -p $(DESTDIR)$(PREFIX)/share/yosys/python3/formalapps
 	cp sbysrc/sby_*.py $(DESTDIR)$(PREFIX)/share/yosys/python3/
+	cp sbysrc/formalapps/*.py $(DESTDIR)$(PREFIX)/share/yosys/python3/formalapps/
 	sed -e 's|##yosys-program-prefix##|"'$(PROGRAM_PREFIX)'"|' < sbysrc/sby_core.py > $(DESTDIR)$(PREFIX)/share/yosys/python3/sby_core.py
 ifeq ($(OS), Windows_NT)
-	sed -e 's|##yosys-sys-path##|sys.path += [os.path.dirname(__file__) + p for p in ["/share/python3", "/../share/yosys/python3"]]|;' \
+	sed -e 's|##yosys-sys-path##|$(SYS_PATH_SED)|;' \
 		-e "s|##yosys-release-version##|release_version = '$(YOSYS_RELEASE_VERSION)'|;" \
 		-e "s|#!/usr/bin/env python3|#!$(PYTHON)|" < sbysrc/sby.py > $(DESTDIR)$(PREFIX)/bin/sby-script.py
 	gcc -DGUI=0 -O -s -o $(DESTDIR)$(PREFIX)/bin/sby.exe extern/launcher.c
+	sed -e 's|##yosys-sys-path##|$(SYS_PATH_SED)|;' \
+		-e "s|#!/usr/bin/env python3|#!$(PYTHON)|" < sbysrc/formalapps/__main__.py > $(DESTDIR)$(PREFIX)/bin/formalapps-script.py
+	gcc -DGUI=0 -O -s -o $(DESTDIR)$(PREFIX)/bin/formalapps.exe extern/launcher.c
 else
-	sed -e 's|##yosys-sys-path##|sys.path += [os.path.dirname(__file__) + p for p in ["/share/python3", "/../share/yosys/python3"]]|;' \
+	sed -e 's|##yosys-sys-path##|$(SYS_PATH_SED)|;' \
 		-e "s|##yosys-release-version##|release_version = '$(YOSYS_RELEASE_VERSION)'|;" < sbysrc/sby.py > $(DESTDIR)$(PREFIX)/bin/sby
 	chmod +x $(DESTDIR)$(PREFIX)/bin/sby
+	sed -e 's|##yosys-sys-path##|$(SYS_PATH_SED)|;' < sbysrc/formalapps/__main__.py > $(DESTDIR)$(PREFIX)/bin/formalapps
+	chmod +x $(DESTDIR)$(PREFIX)/bin/formalapps
 endif
 
 .PHONY: check_cad_suite run_ci
@@ -88,4 +111,4 @@ html:
 
 clean:
 	$(MAKE) -C docs clean
-	rm -rf docs/build sbysrc/sby sbysrc/__pycache__
+	rm -rf docs/build sbysrc/sby sbysrc/__pycache__ sbysrc/formalapps/__pycache__

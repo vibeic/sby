@@ -66,3 +66,36 @@ endif
 include make/rules/collect.mk
 
 endif
+
+# Test suites written as pytest modules instead of *.sby files.
+#
+# make/collect_tests.py globs for *.sby, so these directories contribute NO
+# test target of their own: they appear in make/rules/collect.mk only as
+# directory dependencies of the collector, which means `make test` -- and
+# therefore `make ci`, the only thing .github/workflows/ci.yml runs -- would
+# execute none of their tests.  Wire them in explicitly here.  Each entry gets
+# a `<dir>/pytest` target, a `<dir>/test` alias (so `make -C tests/<dir> test`
+# and the `<dir>/`-prefixed selection documented in make/help.txt both work),
+# and a `<dir>/clean`; `test` and `clean` gain them as prerequisites.
+#
+# Add a directory here whenever its tests are pytest modules.
+PYTEST_SUITES := formalapps formalapps_cdc
+
+# Per-suite artefacts to remove on `clean`, on top of __pycache__/.pytest_cache.
+PYTEST_ARTEFACTS_formalapps := formalapps_* run job.sby
+
+define PYTEST_SUITE_RULES
+.PHONY: $(1)/pytest $(1)/test $(1)/clean
+$(1)/pytest:
+	@python3 make/pytest_suite.py $(1)
+
+$(1)/test: $(1)/pytest
+
+$(1)/clean:
+	rm -rf $$(addprefix $(1)/,__pycache__ .pytest_cache $$(PYTEST_ARTEFACTS_$(1)))
+
+test: $(1)/pytest
+clean: $(1)/clean
+endef
+
+$(foreach suite,$(PYTEST_SUITES),$(eval $(call PYTEST_SUITE_RULES,$(suite))))

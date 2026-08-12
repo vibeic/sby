@@ -9,6 +9,7 @@ import argparse
 import json
 import sys
 
+from . import cdc, cdc_formal, mutation, rdc, safety, triage
 from .aep import app_aep
 from .aip import PROTOCOLS, app_aip
 from .conn import app_conn
@@ -19,15 +20,53 @@ from .runner import _load_sources
 from .sec import app_sec
 from .vacuity import app_vacuity
 
+# The property-level apps.  They all take the same shape of command line
+# (sources + --top + engine knobs), so one flat parser below serves all of them.
+PROPERTY_MODES = ("fpv", "cover", "unr", "vacuity", "sec", "frv", "aip",
+                  "aep", "conn")
 
-def main():
+# The structural / netlist-level apps.  Each of these already owns a COMPLETE
+# argparse front end and a main(argv) of its own, so this CLI hands the rest of
+# the command line to the app verbatim instead of copying its options into the
+# flat parser -- options that would not merge cleanly anyway (--top is optional
+# for cdc/rdc but required for cdc_formal/triage, mutation takes no positional
+# sources at all and three mandatory source lists, safety needs --data-width,
+# and cdc's --waivers has no meaning for any other mode).  Delegating keeps ONE
+# definition of each app's interface: the app's own.
+STRUCTURAL_MODES = {
+    "rdc": rdc.main,                # V39 reset-domain crossings
+    "cdc": cdc.main,                # V40 clock-domain crossings + waivers
+    "cdc_formal": cdc_formal.main,  # V38 functional CDC contracts
+    "safety": safety.main,          # V49 fault-injection safety mechanisms
+    "mutation": mutation.main,      # V50 mutation coverage
+    "triage": triage.main,          # V46 formal/sim trace triage
+}
+
+# Every mode this CLI dispatches.  tests/formalapps_cdc/test_cli_dispatch.py
+# derives its coverage from these declarations and cross-checks them against
+# the package contents, so a newly-added app is probed the moment it arrives.
+MODES = PROPERTY_MODES + tuple(STRUCTURAL_MODES)
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+
+    # A structural app parses its own command line, so it has to be dispatched
+    # BEFORE the flat parser below gets a chance to reject flags that belong to
+    # the app rather than to this file.
+    if argv and argv[0] in STRUCTURAL_MODES:
+        return STRUCTURAL_MODES[argv[0]](argv[1:])
+
     ap = argparse.ArgumentParser(
         prog="formalapps",
-        description="Formal-verification apps (FPV / cover / UNR / vacuity) "
-                    "on top of the sby core engine.")
-    ap.add_argument("mode",
-                    choices=["fpv", "cover", "unr", "vacuity", "sec",
-                             "frv", "aip", "aep", "conn"])
+        description="Formal-verification apps (FPV / cover / UNR / vacuity / "
+                    "SEC / FRV / AEP / conn / AIP, plus the structural RDC / "
+                    "CDC / safety / mutation / triage apps) on top of the sby "
+                    "core engine.",
+        epilog="the structural apps carry their own options -- run "
+               "`formalapps <mode> --help` for %s"
+               % ", ".join(STRUCTURAL_MODES))
+    ap.add_argument("mode", choices=list(MODES))
     ap.add_argument("files", nargs="*", help="Verilog/SV source files")
     ap.add_argument("--top", help="top module name")
     ap.add_argument("--depth", type=int, default=20,
@@ -81,7 +120,17 @@ def main():
     ap.add_argument("--bounded", action="store_true",
                     help="sec: bmc instead of an unbounded proof; the report "
                          "then says BOUNDED_EQUIVALENT, never EQUIVALENT")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
+
+    # A structural mode is listed in `choices` so it shows up in --help and in
+    # the invalid-choice message, but it is only ever handled by the delegation
+    # above.  Reaching here means it was not the first token (e.g.
+    # `formalapps --json r.json cdc ...`), and every branch below would then
+    # treat it as a property-level mode.  Say so instead of running the wrong
+    # app.
+    if args.mode in STRUCTURAL_MODES:
+        ap.error("%s parses its own command line, so the mode must come "
+                 "first: `formalapps %s ...`" % (args.mode, args.mode))
 
     # PDR is an unbounded safety engine and rejects bmc mode; bmc3 is the
     # bounded one.  Only the default is mode-dependent -- an explicit --engine

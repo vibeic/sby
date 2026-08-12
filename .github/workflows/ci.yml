@@ -18,7 +18,9 @@ jobs:
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
       - name: Run SBY tests
-        run: pip install xmlschema && make ci
+        # pytest drives the PYTEST_SUITES entries in tests/Makefile; without it
+        # `make ci` (which sets NOSKIP) would report them as a missing dependency.
+        run: pip install xmlschema pytest && make ci
 
   build_verific:
     runs-on: [self-hosted, linux, x64, fast]

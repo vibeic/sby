@@ -40,6 +40,12 @@ SBYSRC = Path(__file__).resolve().parents[2] / "sbysrc"
 
 MODULES = [
     "cli",          # the one that was broken
+    # The launcher template, and what `python3 -m formalapps` runs. It carries a
+    # __main__ block like the apps do, so the tree-derived check below sees it --
+    # and it IS an entry point a user reaches, so it is probed rather than
+    # filtered out. (It arrived with the `make install` fix that ships the
+    # package; this list drifting is exactly what that check exists to notice.)
+    "__main__",
     "cdc",
     "cdc_formal",
     "mutation",

@@ -31,6 +31,21 @@ driver cannot fabricate either.
 | `conn`    | Formal connectivity: prove a connectivity map's pin-to-pin routes, each under its own condition and latency | VC Formal CC · JasperGold Connectivity |
 | `aip`     | Assertion IP: a reusable protocol property library bound to the DUT by interface detection, with the other side's obligations assumed and the DUT's asserted | VC Formal AIP · JasperGold AIP · Questa QVIP |
 
+The structural / netlist-level apps drive the stock `yosys` binary directly —
+coarse RTLIL for structural analysis, the built-in `sat` engine for proofs, so
+again no external SMT solver.  Each owns its own option set, so
+`formalapps <mode>` hands the rest of the command line straight to that app and
+`formalapps <mode> --help` prints the app's own help:
+
+| mode         | app                                                                     |
+|--------------|-------------------------------------------------------------------------|
+| `rdc`        | Reset-domain crossings: a flop async-reset by `R_src` captured, through combinational logic only, by a flop in a *different* async-reset domain (V39) |
+| `cdc`        | Clock-domain crossings classified `UNSYNCHRONIZED` / `GLITCH_PRONE` / `RECONVERGENCE` / `OK`, with per-instance roll-up and glob waivers — a waiver matching nothing is reported `STALE`, never silently dropped (V40) |
+| `cdc_formal` | Functional CDC: *prove* the multi-bit coherency (`--gray`) and req/ack/data handshake (`--req/--ack/--data`) contracts a structural check cannot see; verdicts are `VIOLATED` / `BOUNDED_OK` / `PROVEN` (V38) |
+| `safety`     | Fault-injection / safety-mechanism verification: prove a checker flags every weight-`w` fault injected into its encoder's codeword, or decode the exact fault vector that slips through (V49) |
+| `mutation`   | Mutation coverage: mutate the DUT with yosys `mutate` and grade an assertion suite against an oracle suite that defines which mutations are real bugs (V50) |
+| `triage`     | Automated formal/sim trace triage: which assertion fired, its RTL source span, the first failing cycle and the counterexample signal slice, as structured JSON (V46) |
+
 ### `conn` — formal connectivity checking
 
 At SoC scale most "wiring" is not a wire: a pin reaches a core through muxes,
@@ -192,6 +207,9 @@ design still elaborates and only the property under test can fail.
 
 ## Usage
 
+Every app is reached through the one front door, `formalapps <mode> ...`
+(`python3 tools/formalapps/formalapps.py <mode> ...`):
+
 ```
 formalapps fpv     design.sv ...  --top TOP [--depth N] [--engine "abc pdr"]
 formalapps cover   design.sv ...  --top TOP
@@ -202,20 +220,50 @@ formalapps sec  --gold ref.v --gate impl.v --gold-top REF --gate-top IMPL
 formalapps aip     dut.v         --top TOP  --protocol apb --role completer
 formalapps aep     dut.v         --top TOP  --rst rst
 formalapps conn    soc.v         --top TOP  --conn conn_map.json
+
+formalapps rdc        dut.v ...  [--top TOP] [--emit-sva rdc.sva]
+formalapps cdc        dut.v ...  [--top TOP] [--waivers waivers.json]
+formalapps cdc_formal dut.v ...  --top TOP  --gray wptr_gray
+formalapps cdc_formal dut.v ...  --top TOP  --req req --ack ack --data data
+formalapps safety     enc.v chk.v --data-width 8 --code-width 4 [--weight 2]
+formalapps mutation   --dut dut.v --tb suite.sv --oracle oracle.sv [--num 32]
+formalapps triage     dut.v ...  --top TOP  [--clock clk] [--cycles 40]
 ```
+
+The six structural apps keep their own option sets — `formalapps <mode> --help`
+prints the app's own help, and the mode must come first on the command line
+because everything after it belongs to that app.  They are also runnable
+directly as `python3 -m formalapps.<mode>`; both doors reach the same `main()`,
+so there is only ever one definition of an app's command line.
 
 Exit status is CI-friendly: `fpv` and `frv` return non-zero if any property or
 contract is not proved; `vacuity` returns non-zero if any property is vacuous;
 `sec` returns non-zero unless the designs are equivalent; `aip` returns
 non-zero unless the DUT is compliant *and* the checks are non-vacuous; `aep`
 returns non-zero if it found anything; `conn` returns non-zero unless every
-route in the map is proven.
+route in the map is proven; `rdc` returns non-zero if any reset-domain crossing
+was found and `cdc` if any crossing is unwaived-violating; `cdc_formal` returns
+non-zero if any contract is violated; `safety` returns non-zero unless the
+mechanism is `PROVEN`; `triage` returns non-zero if the trace is not clean; and
+`mutation` returns non-zero when `--min-score` is given and not met.
 
 ## Gate
 
-`tests/formalapps/` proves each app FAIL→PASS on a buggy/fixed design pair with
-exact, reproducible verdicts and witness depths:
+`tests/formalapps/` proves each property-level app FAIL→PASS on a buggy/fixed
+design pair with exact, reproducible verdicts and witness depths:
 
 ```
 make -C tests/formalapps test
+```
+
+`tests/formalapps_cdc/` is the pytest suite for the structural apps — the same
+FAIL→PASS discipline on exact crossing counts, mutation scores and fault
+vectors — plus the two entry-point gates: every module with a `__main__` block
+must actually start (`test_entry_points_are_invocable.py`) and every mode
+`cli.py` declares must be dispatchable through the documented invocation, with
+its own help, and no app module may exist that the CLI cannot reach
+(`test_cli_dispatch.py`):
+
+```
+python3 -m pytest tests/formalapps_cdc
 ```
