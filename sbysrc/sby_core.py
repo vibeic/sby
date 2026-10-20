@@ -1133,6 +1133,13 @@ class SbyTask(SbyConfig):
                         print("chformal -cover -remove", file=f)
                     print("opt_clean", file=f)
                     print("check", file=f)  # can't detect undriven wires past this point
+                    if (any(engine[0] in ("abc", "aiger") for _, engine in self.engine_list()) or
+                            self.opt_make_model is not None and any(
+                                name.strip() in ("aig", "aig_fold") for name in self.opt_make_model.split(","))):
+                        # $shiftx lowering introduces undef bits. Normalize in
+                        # shared prep so AIG and witness replay use the same
+                        # arbitrary choices, with their usual witness names.
+                        print("techmap t:$shiftx", file=f)
                     print("setundef -undriven -anyseq", file=f)
                     print("opt -fast", file=f)
                     if self.opt_witrename:
