@@ -1,0 +1,32 @@
+# Wide $shiftx lowering introduces undef bits after frontend prep.
+# Defined low bits must agree with data; out-of-range bits stay arbitrary.
+# Mixed engines and default AIG witness replay share the normalized prep.
+[tasks]
+legal_true legal
+oob_claim_zero zero
+oob_claim_one one
+legal_mixed legal mixed
+oob_mixed zero mixed
+smt_only legal smt
+make_aig legal smt forced
+
+[options]
+mode prove
+zero: expect fail
+one: expect fail
+mixed: wait on
+forced: make_model aig
+
+[engines]
+~smt: abc pdr
+mixed: smtbmc yices
+smt: smtbmc yices
+
+[script]
+read_rtlil aig_late_undef.il
+legal: prep -top legal_true
+zero: prep -top oob_claim_zero
+one: prep -top oob_claim_one
+
+[files]
+aig_late_undef.il
